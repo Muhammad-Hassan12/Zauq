@@ -9,6 +9,16 @@ logger = logging.getLogger("zauq.metrics")
 
 # In-memory metrics fallback buffer (bounded at 1000 items)
 IN_MEMORY_LOGS: List[Dict[str, Any]] = []
+_LEGACY_SCHEMA_CLIENTS: set[int] = set()
+_V3_METRIC_COLUMNS = (
+    "guild_id",
+    "channel_id",
+    "user_id",
+    "tier",
+    "provider",
+    "model_name",
+    "response_time_ms",
+)
 
 def estimate_provider_cost(provider, model_name, input_tokens, output_tokens):
     """Use operator-supplied per-model USD rates per million tokens.
@@ -94,11 +104,31 @@ async def log_request_metric(
         IN_MEMORY_LOGS.pop(0)
 
     if db_helper.supabase:
+        client_id = id(db_helper.supabase)
+        payload = {key: value for key, value in entry.items() if key not in ('timestamp', 'estimated_provider_cost')}
+        payload['estimated_cost_usd'] = estimated_provider_cost
+        base_payload = {k: payload[k] for k in _V3_METRIC_COLUMNS if k in payload}
         try:
-            payload = {key:value for key,value in entry.items() if key not in ('timestamp','estimated_provider_cost')}
-            payload['estimated_cost_usd'] = estimated_provider_cost
-            await asyncio.to_thread(lambda: db_helper.supabase.table("request_logs").insert(payload).execute())
+            target_payload = base_payload if client_id in _LEGACY_SCHEMA_CLIENTS else payload
+            await db_helper._run_db(
+                lambda: db_helper.supabase.table("request_logs").insert(target_payload).execute(),
+                op_name="log_request_metric",
+            )
         except Exception as e:
+            if "PGRST204" in str(e) and client_id not in _LEGACY_SCHEMA_CLIENTS:
+                _LEGACY_SCHEMA_CLIENTS.add(client_id)
+                logger.info(
+                    "Supabase request_logs missing v4 telemetry columns (005_v4_metrics.sql pending); "
+                    "falling back to base v3 metric columns."
+                )
+                try:
+                    await db_helper._run_db(
+                        lambda: db_helper.supabase.table("request_logs").insert(base_payload).execute(),
+                        op_name="log_request_metric_v3_fallback",
+                    )
+                    return
+                except Exception as fallback_err:
+                    e = fallback_err
             logger.warning(f"Could not persist request log to Supabase: {e}")
 
 

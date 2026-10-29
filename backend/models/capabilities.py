@@ -105,6 +105,10 @@ def get_thinking_config(
     m = (model_name or "").lower()
 
     if clean_id == "gemini":
+        if not supports_thinking(clean_id, model_name):
+            return {}
+        if m.startswith("gemini-3"):
+            return {"thinking_level": "high"}
         return {"thinking_budget": 2048}
     elif clean_id == "anthropic":
         if supports_thinking(clean_id, model_name):

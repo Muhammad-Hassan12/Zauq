@@ -20,9 +20,16 @@ logger = logging.getLogger("zauq.search.service")
 
 _FILLER_PATTERNS = [
     re.compile(
-        r'^(?:please\s+)?(?:can\s+you\s+)?'
-        r'(?:search\s+(?:for|about|the\s+web\s+for)?|research\s+about|look\s+up'
-        r'|find\s+information\s+on|tell\s+me\s+about|what\s+do\s+you\s+know\s+about|investigate|explore)\s+',
+        r'^(?:hey\s+|hi\s+|hello\s+|yo\s+|ok(?:ay)?\s+)?(?:@?zauq[\s,.:;!\-…]*)+',
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r'^(?:please\s+)?(?:can\s+you\s+|could\s+you\s+|would\s+you\s+)?'
+        r'(?:do\s+|perform\s+|run\s+|conduct\s+|make\s+)?(?:a\s+|an\s+)?'
+        r'(?:deep[\s-]+|thorough\s+|comprehensive\s+|detailed\s+|in[\s-]+depth\s+|full\s+)?'
+        r'(?:search\s+(?:for|about|on|the\s+web\s+for)?|research\s+(?:about|on|into|for)?|look\s+up'
+        r'|find\s+information\s+on|tell\s+me\s+about|what\s+do\s+you\s+know\s+about|investigate|explore)'
+        r'\s*[:\-–—]?\s*',
         re.IGNORECASE,
     ),
     re.compile(
@@ -32,10 +39,48 @@ _FILLER_PATTERNS = [
     ),
 ]
 
+_INLINE_META_GLUE = re.compile(
+    r'\b(?:the\s+(?:challenge|topic|question|subject|project)\s+(?:will\s+be|is)|specifically|namely)\s*:\s*',
+    re.IGNORECASE,
+)
+
 _STOP_WORDS = frozenset({
     "a", "an", "the", "in", "on", "at", "of", "for", "to",
     "and", "or", "is", "are", "where", "it", "not", "allowed",
+    "does", "has", "have", "had", "will", "be", "been", "from", "with", "that", "this",
 })
+
+
+def _strip_conversational_wrappers(raw_query: str) -> str:
+    """Strip bot greetings, deep-research instructions, and normalize whitespace."""
+    cleaned = raw_query.strip()
+    # Apply leading/trailing filler removal up to twice for stacked preambles
+    for _ in range(2):
+        for pat in _FILLER_PATTERNS:
+            cleaned = pat.sub("", cleaned).strip()
+    cleaned = _INLINE_META_GLUE.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or re.sub(r"\s+", " ", raw_query).strip()
+
+
+def _distill_keywords(text: str, max_words: int = 14) -> str:
+    """Distill a verbose paragraph into high-signal search terms while keeping acronyms/titles."""
+    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9'_-]*", text)
+    seen_lower: set[str] = set()
+    kept: list[str] = []
+    for tok in tokens:
+        low = tok.lower()
+        if low in _STOP_WORDS:
+            continue
+        if len(tok) <= 2 and not tok.isupper() and not tok.isdigit():
+            continue
+        if low in seen_lower:
+            continue
+        seen_lower.add(low)
+        kept.append(tok)
+        if len(kept) >= max_words:
+            break
+    return " ".join(kept)
 
 
 def optimize_queries(raw_query: str, max_queries: int = 3) -> list[str]:
@@ -43,28 +88,57 @@ def optimize_queries(raw_query: str, max_queries: int = 3) -> list[str]:
     Remove conversational filler and optionally generate a keyword variant.
     Returns 1-3 search queries, always starting with the cleaned version.
     """
-    if not raw_query:
+    if not raw_query or not raw_query.strip():
         return []
-    cleaned = raw_query.strip()
-    for pat in _FILLER_PATTERNS:
-        cleaned = pat.sub("", cleaned).strip()
-    if not cleaned:
-        cleaned = raw_query.strip()
+    cleaned = _strip_conversational_wrappers(raw_query)
 
-    queries = [cleaned]
+    # Distill overly verbose multi-sentence prompts (>130 chars) so search APIs get focused queries
+    if len(cleaned) > 130:
+        distilled = _distill_keywords(cleaned, max_words=14)
+        primary = distilled if distilled else cleaned[:130].strip()
+    else:
+        primary = cleaned
+
+    queries = [primary]
 
     words = cleaned.split()
     if len(words) > 6:
-        keywords = [w for w in words if w.lower() not in _STOP_WORDS and len(w) > 2]
+        keywords = [
+            w.strip(".,;:!?\"'()")
+            for w in words
+            if w.strip(".,;:!?\"'()").lower() not in _STOP_WORDS and len(w.strip(".,;:!?\"'()")) > 2
+        ]
         if len(keywords) >= 3:
             kw_query = " ".join(keywords[:7])
-            if kw_query != cleaned:
+            if kw_query and kw_query != primary:
                 queries.append(kw_query)
 
     return queries[:max_queries]
 
 
 # Search/should-search heuristic (preserved from v3)
+
+_DEEP_RESEARCH_TRIGGERS = (
+    "deep research",
+    "deep-research",
+    "deep search",
+    "deep-search",
+    "in-depth research",
+    "in depth research",
+    "thorough research",
+    "comprehensive research",
+    "detailed research",
+    "research in depth",
+    "research thoroughly",
+)
+
+
+def should_deep_search(query: str) -> bool:
+    """Return True when the user explicitly asks for deep / thorough multi-source research."""
+    if not query or len(query.strip()) < 5:
+        return False
+    q = re.sub(r"\s+", " ", query.lower())
+    return any(trigger in q for trigger in _DEEP_RESEARCH_TRIGGERS)
 
 _EXPLICIT_TRIGGERS = frozenset({
     "search", "look up", "find info", "find information", "find out",
@@ -192,11 +266,38 @@ def decompose_deep_research_queries(topic: str, max_queries: int = 3) -> list[st
     """
     Decomposes a broad research topic into up to 3 focused, complementary search queries.
     - Query 1: Clean core topic / overview
-    - Query 2: Technical architecture / mechanics / specifications
+    - Query 2: Technical architecture / mechanics / specifications (or titled entity + official data)
     - Query 3: Recent updates / benchmarks / comparisons
     """
+    stripped = _strip_conversational_wrappers(topic)
     cleaned = optimize_queries(topic, max_queries=1)
-    base_q = cleaned[0] if cleaned else topic.strip()
+    base_q = cleaned[0] if cleaned else stripped
+
+    # For verbose multi-sentence prompts (>100 chars), build concise entity-focused sub-queries
+    if len(stripped) > 100:
+        short_core = _distill_keywords(stripped, max_words=8) or base_q
+        # Check for a specific titled entity (quoted or colon-delimited phrase)
+        quoted_match = re.search(r'"([^"]{6,100})"', stripped)
+        colon_parts = [p.strip(" .") for p in stripped.split(":") if len(p.strip()) >= 6]
+        if quoted_match:
+            entity_q = f'"{quoted_match.group(1)}" data details specifications'
+        elif len(colon_parts) >= 2:
+            # e.g., "... Flame in Freefall: AI-Powered Fire Safety Insights..."
+            title_head = colon_parts[-2].split(".")[-1].strip()
+            title_sub = _distill_keywords(colon_parts[-1], max_words=6)
+            focused = f"{title_head} {title_sub}".strip()
+            entity_q = f"{focused} official data resources".strip()
+        else:
+            entity_q = f"{short_core} architecture details specifications"
+
+        candidates = [
+            base_q,
+            entity_q if entity_q != base_q else f"{short_core} official details specifications",
+            f"{short_core} overview release updates",
+        ]
+        # Preserve order while deduplicating
+        deduped = list(dict.fromkeys(candidates))
+        return deduped[:max_queries]
 
     candidates = [
         base_q,
@@ -318,9 +419,10 @@ class SearchService:
                         unique.setdefault(result.url, result)
         # Retry an empty result set once; authentication/outage failures are not retried.
         if not unique and not errors:
-            fallback_q = f"{topic.strip()} overview"
+            seed_q = queries[0] if queries else _strip_conversational_wrappers(topic)
+            fallback_q = f"{seed_q} overview"
             if fallback_q in queries:
-                fallback_q = f"{topic.strip()} info"
+                fallback_q = f"{seed_q} info"
             response = await self.search(fallback_q, category=category, max_results=5)
             search_calls += response.search_calls
             queries.append(fallback_q)

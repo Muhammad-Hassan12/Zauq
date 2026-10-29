@@ -18,6 +18,7 @@ from backend.search.service import (
     search_service,
     optimize_queries,
     should_search,
+    should_deep_search,
     extract_urls as svc_extract_urls,
 )
 
@@ -110,6 +111,10 @@ class WebSearchEngine:
     def should_search_web(self, query: str) -> bool:
         """Intelligent heuristic check if a user query requires live web search."""
         return should_search(query)
+
+    def should_deep_search_web(self, query: str) -> bool:
+        """Heuristic check if a user query explicitly asks for deep multi-source web research."""
+        return should_deep_search(query)
 
 
 web_search_engine = WebSearchEngine()

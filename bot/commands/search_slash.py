@@ -96,7 +96,7 @@ class SearchSlash(commands.Cog):
         except httpx.TimeoutException:
             await interaction.followup.send(
                 "⏳ **Search Timed Out**: Gathering multi-source web intelligence took too long. "
-                "Please try again or use a faster model like Gemini Flash via `/model set provider:gemini model:gemini-2.5-flash`!"
+                f"Please try again or use a faster model like Gemini Flash Lite via `/model set provider:gemini model:{settings.GEMINI_FALLBACK_MODEL}`!"
             )
         except Exception as e:
             err_msg = str(e) if str(e).strip() else (repr(e) or type(e).__name__)

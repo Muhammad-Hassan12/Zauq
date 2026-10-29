@@ -4,6 +4,7 @@ import ipaddress
 import urllib.parse
 import asyncio
 import logging
+import zlib
 import httpx
 import re
 from backend.search.models import FetchResult
@@ -27,7 +28,13 @@ from backend.security.ssrf import is_safe_public_url
 from backend.security.ssrf import is_safe_ip_address
 
 
-async def _bounded_get(url: str, timeout: float) -> tuple[int, dict, str]:
+async def _bounded_get(
+    url: str,
+    timeout: float,
+    *,
+    allow_compression: bool = False,
+    user_agent: str | None = None,
+) -> tuple[int, dict, str]:
     """Resolve once, connect to that public IP, and cap bytes before decoding.
 
     Original Host/SNI are retained for virtual hosting and certificate checks.
@@ -42,36 +49,76 @@ async def _bounded_get(url: str, timeout: float) -> tuple[int, dict, str]:
     if not ips or any(not is_safe_ip_address(ipaddress.ip_address(ip)) for ip in ips):
         raise ValueError('Restricted destination')
     target = httpx.URL(url).copy_with(host=ips[0])
-    headers = {'Host': parsed.netloc, 'User-Agent': _USER_AGENT, 'Accept-Encoding': 'identity'}
+    headers = {
+        'Host': parsed.netloc,
+        'User-Agent': user_agent or _USER_AGENT,
+        'Accept-Encoding': 'gzip, deflate, identity' if allow_compression else 'identity',
+    }
+    if allow_compression:
+        headers['Accept'] = 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
     async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, verify=True) as client:
         async with client.stream('GET', target, headers=headers, extensions={'sni_hostname': parsed.hostname}) as response:
             if response.status_code != 200:
                 return response.status_code, dict(response.headers), ''
-            if response.headers.get('content-encoding', 'identity').lower() not in ('identity', ''):
+            encoding = response.headers.get('content-encoding', 'identity').lower().strip()
+            if not allow_compression:
+                if encoding not in ('identity', ''):
+                    raise ValueError('Compressed downloads are not accepted')
+            elif encoding not in ('identity', '', 'gzip', 'x-gzip', 'deflate'):
                 raise ValueError('Compressed downloads are not accepted')
             limit = min(max(settings.WEB_FETCH_MAX_BYTES, 1), 2000000)
             length = response.headers.get('content-length')
             if length and int(length) > limit:
                 raise ValueError('Download exceeds byte limit')
             body = bytearray()
-            async for chunk in response.aiter_raw(chunk_size=8192):
-                if len(body) + len(chunk) > limit:
+            if allow_compression and encoding in ('gzip', 'x-gzip', 'deflate'):
+                wbits = (16 + zlib.MAX_WBITS) if encoding in ('gzip', 'x-gzip') else zlib.MAX_WBITS
+                decompressor = zlib.decompressobj(wbits)
+                raw_seen = 0
+                async for chunk in response.aiter_raw(chunk_size=8192):
+                    raw_seen += len(chunk)
+                    if raw_seen > limit:
+                        raise ValueError('Download exceeds byte limit')
+                    max_out = limit - len(body) + 1
+                    try:
+                        piece = decompressor.decompress(chunk, max_out)
+                    except zlib.error:
+                        if encoding == 'deflate' and raw_seen == len(chunk) and not body:
+                            decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                            piece = decompressor.decompress(chunk, max_out)
+                        else:
+                            raise ValueError('Invalid compressed response stream')
+                    if len(body) + len(piece) > limit or decompressor.unconsumed_tail:
+                        raise ValueError('Download exceeds byte limit')
+                    body.extend(piece)
+                tail = decompressor.flush()
+                if len(body) + len(tail) > limit:
                     raise ValueError('Download exceeds byte limit')
-                body.extend(chunk)
+                body.extend(tail)
+            else:
+                async for chunk in response.aiter_raw(chunk_size=8192):
+                    if len(body) + len(chunk) > limit:
+                        raise ValueError('Download exceeds byte limit')
+                    body.extend(chunk)
             return response.status_code, dict(response.headers), body.decode('utf-8', errors='replace')
 
 
 # Fetch implementation
 
 _USER_AGENT = "Mozilla/5.0 (compatible; Zauq-Bot/4.0)"
+_DIRECT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 ZauqBot/4.0"
+)
 _JINA_BASE = "https://r.jina.ai/"
 
 
 async def _fetch_via_jina(url: str, max_chars: int) -> str | None:
     """Try to fetch readable content via Jina Reader. Returns None on failure."""
     jina_url = f"{_JINA_BASE}{url}"
+    jina_timeout = max(1.0, float(getattr(settings, "WEB_JINA_TIMEOUT_SECONDS", 8.0) or 8.0))
     try:
-        status, _, body = await _bounded_get(jina_url, 3.5)
+        status, _, body = await _bounded_get(jina_url, jina_timeout)
         if status == 200 and len(body.strip()) > 50:
             return body.strip()[:max_chars]
     except Exception as exc:
@@ -84,17 +131,18 @@ async def _fetch_direct(url: str, max_chars: int) -> str | None:
     SSRF-safe direct HTTP fetch with manual redirect tracking.
     Returns clean text or None on failure.
     """
-    headers = {
-        "User-Agent": _USER_AGENT,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    }
     current_url = url
     try:
         for _ in range(3):  # max 3 redirects, each re-validated
             if not is_safe_public_url(current_url):
                 logger.warning(f"Direct fetch blocked SSRF redirect to '{current_url}'")
                 return None
-            status, response_headers, body = await _bounded_get(current_url, 6.0)
+            status, response_headers, body = await _bounded_get(
+                current_url,
+                8.0,
+                allow_compression=True,
+                user_agent=_DIRECT_USER_AGENT,
+            )
             if status in (301, 302, 303, 307, 308):
                 location = response_headers.get('location')
                 if location:

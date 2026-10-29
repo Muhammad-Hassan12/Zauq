@@ -1,8 +1,12 @@
 from backend.memory.usage import record_usage
+import asyncio
+import logging
 import re
 import httpx
 from typing import List, Dict, Any, AsyncGenerator, Optional
 from backend.config import settings
+
+logger = logging.getLogger("zauq.gemini_client")
 
 def sanitize_response_output(text: str) -> str:
     """
@@ -60,9 +64,44 @@ from backend.models.tool_schemas import to_gemini_tools, normalize_tool_call_nam
 from backend.tools.aliases import canonical_to_alias
 
 class GeminiClient:
+    _TRANSIENT_STATUS_CODES = frozenset({429, 502, 503, 504})
+
     def __init__(self, api_key: str = None):
         self.api_key = api_key or settings.GEMINI_API_KEY
-        self.default_model = "gemini-2.5-flash"
+        self.default_model = settings.GEMINI_DEFAULT_MODEL or "gemini-2.5-flash"
+
+    async def _post_with_retry(
+        self,
+        client: httpx.AsyncClient,
+        url: str,
+        payload: Dict[str, Any],
+        model_path: str,
+    ) -> httpx.Response:
+        """Execute a POST request with 1 bounded retry on transient upstream/network errors."""
+        try:
+            response = await client.post(url, json=payload)
+        except httpx.TransportError as exc:
+            logger.warning(f"Transient Gemini transport error for {model_path} ({exc}); retrying once.")
+            await asyncio.sleep(0.8)
+            response = await client.post(url, json=payload)
+
+        if response.status_code in self._TRANSIENT_STATUS_CODES:
+            logger.warning(
+                f"Transient Gemini HTTP {response.status_code} for {model_path}; retrying once."
+            )
+            await asyncio.sleep(0.8)
+            response = await client.post(url, json=payload)
+
+        if (
+            response.status_code == 400
+            and "thinkingConfig" in payload.get("generationConfig", {})
+            and "thinking" in response.text.lower()
+        ):
+            logger.info(f"Model {model_path} rejected thinkingConfig; retrying without thinkingConfig.")
+            payload["generationConfig"].pop("thinkingConfig", None)
+            response = await client.post(url, json=payload)
+
+        return response
 
     def _prepare_payload(
         self,
@@ -208,8 +247,13 @@ class GeminiClient:
             model_name=target_model,
         )
 
-        async with httpx.AsyncClient(timeout=600.0) as client:
-            response = await client.post(url, json=payload)
+        call_timeout = (
+            settings.PROVIDER_DEEP_CALL_TIMEOUT_SECONDS
+            if thinking_enabled
+            else settings.PROVIDER_CALL_TIMEOUT_SECONDS
+        )
+        async with httpx.AsyncClient(timeout=httpx.Timeout(call_timeout, connect=15.0)) as client:
+            response = await self._post_with_retry(client, url, payload, model_path)
             if response.status_code != 200:
                 if enable_search and response.status_code == 400:
                     payload.pop("tools", None)
@@ -219,7 +263,7 @@ class GeminiClient:
                     raise RuntimeError(f"Gemini API Error ({response.status_code}) for model {model_path}: {response.text}")
 
             data = response.json()
-            record_usage('gemini', model_name or "gemini-2.5-flash", data)
+            record_usage('gemini', target_model, data)
             try:
                 candidate = data["candidates"][0]
                 raw_text = '\n'.join(p['text'] for p in candidate['content']['parts'] if 'text' in p and not p.get('thought'))
@@ -313,13 +357,18 @@ class GeminiClient:
             model_name=target_model,
         )
 
-        async with httpx.AsyncClient(timeout=600.0) as client:
-            response = await client.post(url, json=payload)
+        call_timeout = (
+            settings.PROVIDER_DEEP_CALL_TIMEOUT_SECONDS
+            if thinking_enabled
+            else settings.PROVIDER_CALL_TIMEOUT_SECONDS
+        )
+        async with httpx.AsyncClient(timeout=httpx.Timeout(call_timeout, connect=15.0)) as client:
+            response = await self._post_with_retry(client, url, payload, model_path)
             if response.status_code != 200:
                 raise RuntimeError(f"Gemini Agent Turn Error ({response.status_code}) for model {model_path}: {response.text}")
 
             data = response.json()
-            record_usage('gemini', model_name or "gemini-2.5-flash", data)
+            record_usage('gemini', target_model, data)
             try:
                 candidate = data["candidates"][0]
                 parts = candidate.get("content", {}).get("parts", [])

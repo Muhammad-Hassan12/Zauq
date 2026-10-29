@@ -49,16 +49,19 @@ async def get_pending_reminders():
 
     try:
         now_str = datetime.datetime.utcnow().isoformat()
-        res = await asyncio.to_thread(
+        res = await db_helper._run_db(
             lambda: db_helper.supabase.table("scheduled_reminders")
                 .select("*")
                 .lte("remind_at", now_str)
                 .eq("delivered", False)
                 .eq("delivering", False)   # skip in-flight reminders to prevent duplicates
                 .limit(20)
-                .execute()
+                .execute(),
+            default=None,
+            degrade_on_error=True,
+            op_name="get_pending_reminders",
         )
-        return {"reminders": res.data or []}
+        return {"reminders": (res.data or []) if res else []}
     except Exception as e:
         logger.error(f"Failed to fetch pending reminders: {e}")
         raise HTTPException(status_code=500, detail="Failed to fetch pending reminders.")

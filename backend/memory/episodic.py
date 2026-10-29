@@ -42,6 +42,13 @@ def _has_contradiction_signal(fact_text: str) -> bool:
     return any(sig in lower for sig in _NEGATION_SIGNALS)
 
 
+async def _reinforce_memories_sequential(memory_ids: List[str]) -> None:
+    """Reinforce retrieved memories sequentially to avoid concurrent DB thread spikes."""
+    for mid in memory_ids:
+        if mid:
+            await db_helper.reinforce_memory(mid)
+
+
 async def get_relevant_user_memories(
     user_id: str,
     query_text: str,
@@ -71,11 +78,10 @@ async def get_relevant_user_memories(
                 limit=limit
             )
             if memories:
-                # Reinforce accessed memories asynchronously
-                for mem in memories:
-                    mid = mem.get("memory_id")
-                    if mid:
-                        asyncio.create_task(db_helper.reinforce_memory(mid))
+                # Reinforce accessed memories asynchronously in a single sequential task
+                mids = [mem.get("memory_id") for mem in memories if mem.get("memory_id")]
+                if mids:
+                    asyncio.create_task(_reinforce_memories_sequential(mids))
                 return memories
     except Exception as e:
         logger.debug(f"Vector memory retrieval fallback for user {user_id}: {e}")

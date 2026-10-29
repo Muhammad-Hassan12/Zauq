@@ -53,12 +53,13 @@ class XPManager:
 
         try:
             # Fetch existing stats using composite PK (user_id + guild_id)
-            res = await asyncio.to_thread(
+            res = await db_helper._run_db(
                 lambda: db_helper.supabase.table("user_stats")
                     .select("*")
                     .eq("user_id", user_id)
                     .eq("guild_id", guild_id or "global")
-                    .execute()
+                    .execute(),
+                op_name="award_xp_select",
             )
             existing = res.data[0] if res.data else None
 
@@ -88,12 +89,13 @@ class XPManager:
                 elif stat_type == "trivia_played":
                     payload["trivia_played"] = existing.get("trivia_played", 0) + 1
 
-                up_res = await asyncio.to_thread(
+                up_res = await db_helper._run_db(
                     lambda: db_helper.supabase.table("user_stats")
                         .update(payload)
                         .eq("user_id", user_id)
                         .eq("guild_id", guild_id or "global")
-                        .execute()
+                        .execute(),
+                    op_name="award_xp_update",
                 )
                 return up_res.data[0] if up_res.data else payload
             else:
@@ -112,8 +114,9 @@ class XPManager:
                     "trivia_correct": 1 if stat_type == "trivia_correct" else 0,
                     "trivia_played": 1 if "trivia" in stat_type else 0,
                 }
-                in_res = await asyncio.to_thread(
-                    lambda: db_helper.supabase.table("user_stats").insert(payload).execute()
+                in_res = await db_helper._run_db(
+                    lambda: db_helper.supabase.table("user_stats").insert(payload).execute(),
+                    op_name="award_xp_insert",
                 )
                 return in_res.data[0] if in_res.data else payload
 

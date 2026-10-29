@@ -253,7 +253,7 @@ class ModelRouter:
         target_model = self._resolve_target_model(provider, model_name)
 
         if provider == "gemini":
-            target_model = model_name or "gemini-2.5-flash"
+            target_model = model_name or settings.GEMINI_DEFAULT_MODEL
             async for chunk in self.gemini_client.generate_stream(
                 messages=messages,
                 system_prompt=system_prompt,
@@ -345,7 +345,7 @@ class ModelRouter:
             )
 
         if provider == "gemini":
-            target_model = model_name or "gemini-2.5-flash"
+            target_model = model_name or settings.GEMINI_DEFAULT_MODEL
             return await self.gemini_client.generate_agent_turn(
                 messages=messages,
                 tools=tools,

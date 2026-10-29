@@ -17,7 +17,10 @@ async def add_server_lore(guild_id: str, source_type: str, content: str) -> Dict
         "content": content,
         "embedding": embedding
     }
-    res = await asyncio.to_thread(lambda: db_helper.supabase.table("server_lore").insert(payload).execute())
+    res = await db_helper._run_db(
+        lambda: db_helper.supabase.table("server_lore").insert(payload).execute(),
+        op_name="add_server_lore",
+    )
     return res.data[0] if res.data else payload
 
 async def search_server_lore(guild_id: str, query_text: str, top_k: int = 3) -> List[Dict[str, Any]]:
@@ -28,27 +31,35 @@ async def search_server_lore(guild_id: str, query_text: str, top_k: int = 3) -> 
         query_embedding = await embedding_client.get_embedding(query_text)
         # Try RPC vector similarity search first
         try:
-            rpc_res = db_helper.supabase.rpc(
-                "match_server_lore",
-                {
-                    "query_embedding": query_embedding,
-                    "match_guild_id": guild_id,
-                    "match_threshold": 0.1,
-                    "match_count": top_k
-                }
-            ).execute()
-            if rpc_res.data:
+            rpc_res = await db_helper._run_db(
+                lambda: db_helper.supabase.rpc(
+                    "match_server_lore",
+                    {
+                        "query_embedding": query_embedding,
+                        "match_guild_id": guild_id,
+                        "match_threshold": 0.1,
+                        "match_count": top_k
+                    }
+                ).execute(),
+                op_name="match_server_lore",
+            )
+            if rpc_res and rpc_res.data:
                 return rpc_res.data
         except Exception as rpc_err:
             logger.info(f"RPC match_server_lore fallback to table query: {rpc_err}")
 
         # Fallback to direct table query by guild_id
-        res = db_helper.supabase.table("server_lore") \
-            .select("lore_id, guild_id, source_type, content") \
-            .eq("guild_id", guild_id) \
-            .limit(top_k) \
-            .execute()
-        return res.data or []
+        res = await db_helper._run_db(
+            lambda: db_helper.supabase.table("server_lore")
+                .select("lore_id, guild_id, source_type, content")
+                .eq("guild_id", guild_id)
+                .limit(top_k)
+                .execute(),
+            default=None,
+            degrade_on_error=True,
+            op_name="search_server_lore_table",
+        )
+        return res.data if (res and res.data) else []
     except Exception as e:
         logger.warning(f"Failed to query server lore: {e}")
         return []

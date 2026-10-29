@@ -3,6 +3,7 @@ import httpx
 import json
 import logging
 from typing import List, Dict, Any, AsyncGenerator, Optional
+from backend.config import settings
 from backend.models.gemini_client import sanitize_response_output
 
 from backend.agent.types import AgentModelTurn, ToolCall, ToolResultMessage
@@ -108,7 +109,12 @@ class OpenAICompatibleClient:
             "stream": False
         }
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0)) as client:
+        call_timeout = (
+            settings.PROVIDER_DEEP_CALL_TIMEOUT_SECONDS
+            if thinking_enabled
+            else settings.PROVIDER_CALL_TIMEOUT_SECONDS
+        )
+        async with httpx.AsyncClient(timeout=httpx.Timeout(call_timeout, connect=15.0)) as client:
             response = await client.post(url, json=payload, headers=self._headers())
             if response.status_code != 200:
                 raise RuntimeError(f"OpenAI-Compatible API Error ({response.status_code}) from {self.base_url} for model '{model}': {response.text}")
@@ -149,7 +155,12 @@ class OpenAICompatibleClient:
             payload["tools"] = to_openai_tools(tools)
             payload["tool_choice"] = "auto"
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0)) as client:
+        call_timeout = (
+            settings.PROVIDER_DEEP_CALL_TIMEOUT_SECONDS
+            if thinking_enabled
+            else settings.PROVIDER_CALL_TIMEOUT_SECONDS
+        )
+        async with httpx.AsyncClient(timeout=httpx.Timeout(call_timeout, connect=15.0)) as client:
             response = await client.post(url, json=payload, headers=self._headers())
             if response.status_code != 200:
                 raise RuntimeError(f"OpenAI-Compatible Agent Turn Error ({response.status_code}) from {self.base_url} for model '{model}': {response.text}")

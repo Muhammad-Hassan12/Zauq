@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     # LLM Providers
     GEMINI_API_KEY: str = ""
     GEMINI_DEFAULT_MODEL: str = "gemini-2.5-flash"
+    GEMINI_FALLBACK_MODEL: str = "gemini-3.1-flash-lite"
+    GEMINI_SECONDARY_FALLBACK_MODEL: str = "gemini-2.5-flash"
     DO_MODEL_ACCESS_KEY: str = ""
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     KAGGLE_TUNNEL_URL: str = ""
@@ -43,6 +45,7 @@ class Settings(BaseSettings):
     WEB_SEARCH_CACHE_TTL_SECONDS: int = 300
     WEB_SEARCH_MAX_RESULTS: int = 5
     WEB_FETCH_MAX_PAGES: int = 3
+    WEB_JINA_TIMEOUT_SECONDS: float = 8.0
     GEMINI_NATIVE_GROUNDING_ENABLED: bool = False
 
     # ── v4 MCP ────────────────────────────────────────────────────────────────
@@ -56,6 +59,8 @@ class Settings(BaseSettings):
     WEB_FETCH_CONCURRENCY: int = 3
     AGENT_TOTAL_TIMEOUT_SECONDS: float = 90.0
     AGENT_DEEP_RESEARCH_TIMEOUT_SECONDS: float = 180.0
+    PROVIDER_CALL_TIMEOUT_SECONDS: float = 45.0
+    PROVIDER_DEEP_CALL_TIMEOUT_SECONDS: float = 90.0
     FILE_GENERATION_TIMEOUT_SECONDS: float = 600.0
     MODEL_PRICING_JSON: str = '{}'
 

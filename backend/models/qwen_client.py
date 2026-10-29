@@ -158,7 +158,12 @@ class QwenClient:
 
         url = f"{self.base_url}/chat/completions"
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0)) as client:
+        call_timeout = (
+            settings.PROVIDER_DEEP_CALL_TIMEOUT_SECONDS
+            if thinking_enabled
+            else settings.PROVIDER_CALL_TIMEOUT_SECONDS
+        )
+        async with httpx.AsyncClient(timeout=httpx.Timeout(call_timeout, connect=15.0)) as client:
             response = await client.post(url, json=payload, headers=self._headers())
             if response.status_code != 200:
                 raise RuntimeError(
@@ -253,7 +258,12 @@ class QwenClient:
 
         url = f"{self.base_url}/chat/completions"
 
-        async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0)) as client:
+        call_timeout = (
+            settings.PROVIDER_DEEP_CALL_TIMEOUT_SECONDS
+            if thinking_enabled
+            else settings.PROVIDER_CALL_TIMEOUT_SECONDS
+        )
+        async with httpx.AsyncClient(timeout=httpx.Timeout(call_timeout, connect=15.0)) as client:
             response = await client.post(url, json=payload, headers=self._headers())
             if response.status_code != 200:
                 raise RuntimeError(

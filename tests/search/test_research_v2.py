@@ -18,6 +18,8 @@ from backend.search.service import (
     SearchService,
     extract_evidence_excerpt,
     decompose_deep_research_queries,
+    optimize_queries,
+    should_deep_search,
 )
 
 
@@ -189,3 +191,78 @@ async def test_deep_research_zero_results_single_fallback():
         assert mock_serper.search.call_count == 4
         assert len(res.evidence) == 1
         assert res.evidence[0].source_url == "https://example.com/fallback"
+
+
+def test_multiline_bot_preamble_distillation_and_deep_trigger():
+    """Verify multi-line conversational preambles ('Zauq... do a deep research on:') strip cleanly."""
+    nasa_prompt = (
+        "Zauq... do a deep research on:\n"
+        "Does NASA has released the data for the NASA Build an App challenge. "
+        "the challenge will be: Flame in Freefall: AI-Powered Fire Safety Insights from Microgravity Combustion Data."
+    )
+    assert should_deep_search(nasa_prompt) is True
+    assert should_deep_search("Hey Zauq, how is your day?") is False
+
+    opt = optimize_queries(nasa_prompt, max_queries=2)
+    assert len(opt) >= 1
+    assert "zauq" not in opt[0].lower()
+    assert "do a deep research" not in opt[0].lower()
+    assert "NASA" in opt[0]
+    assert "Flame" in opt[0]
+    assert len(opt[0]) <= 135
+
+    decomposed = decompose_deep_research_queries(nasa_prompt, max_queries=3)
+    assert len(decomposed) == 3
+    assert all("zauq" not in q.lower() for q in decomposed)
+    assert any("Flame in Freefall" in q for q in decomposed)
+
+
+@pytest.mark.asyncio
+async def test_bounded_get_gzip_decompression_and_bomb_guard(monkeypatch):
+    """Direct fetch supports safe gzip decoding while blocking decompression bombs."""
+    import gzip
+    import socket
+    from contextlib import asynccontextmanager
+    from backend.search import fetcher
+    from backend.config import settings
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a: [(2, 1, 6, "", ("93.184.216.34", 443))])
+    monkeypatch.setattr(settings, "WEB_FETCH_MAX_BYTES", 500)
+
+    valid_gzip = gzip.compress(b"<html><body><h1>Flame in Freefall</h1><p>NASA dataset details.</p></body></html>")
+    bomb_gzip = gzip.compress(b"A" * 5000)
+
+    def make_client(payload_bytes: bytes):
+        class Resp:
+            status_code = 200
+            headers = {"content-encoding": "gzip"}
+
+            async def aiter_raw(self, **kwargs):
+                yield payload_bytes
+
+        class Client:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            @asynccontextmanager
+            async def stream(self, method, url, **kwargs):
+                yield Resp()
+
+        return Client()
+
+    monkeypatch.setattr(fetcher.httpx, "AsyncClient", lambda **kw: make_client(valid_gzip))
+    status, _, decoded = await fetcher._bounded_get("https://example.com/challenge", 2.0, allow_compression=True)
+    assert status == 200
+    assert "Flame in Freefall" in decoded
+
+    # Default allow_compression=False still rejects compressed payloads
+    with pytest.raises(ValueError, match="Compressed"):
+        await fetcher._bounded_get("https://example.com/challenge", 2.0)
+
+    # Decompression bomb exceeding WEB_FETCH_MAX_BYTES is rejected mid-stream
+    monkeypatch.setattr(fetcher.httpx, "AsyncClient", lambda **kw: make_client(bomb_gzip))
+    with pytest.raises(ValueError, match="byte limit"):
+        await fetcher._bounded_get("https://example.com/challenge", 2.0, allow_compression=True)

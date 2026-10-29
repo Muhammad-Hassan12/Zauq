@@ -1,18 +1,60 @@
 import asyncio
 import logging
 from datetime import datetime, timezone, timedelta
+import httpx
 from supabase import create_client, Client
+from supabase.lib.client_options import SyncClientOptions
 from backend.config import settings
-from typing import Dict, Any, Optional, List
+from typing import Callable, Dict, Any, Optional, List, TypeVar
 
 logger = logging.getLogger("zauq.db")
+
+T = TypeVar("T")
+
+
+def _create_supabase_client() -> Client:
+    """Create a Supabase client backed by a thread-safe HTTP/1.1 connection pool."""
+    http_client = httpx.Client(
+        http2=False,
+        timeout=httpx.Timeout(10.0, connect=5.0),
+        limits=httpx.Limits(
+            max_connections=20,
+            max_keepalive_connections=10,
+            keepalive_expiry=25.0,
+        ),
+    )
+    options = SyncClientOptions(
+        httpx_client=http_client,
+        postgrest_client_timeout=10,
+    )
+    return create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY, options=options)
+
+
+def _is_transient_db_error(exc: Exception) -> bool:
+    """Identify stale socket / HTTP transport disconnects safe for a single retry."""
+    if isinstance(exc, httpx.TransportError):
+        return True
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in (
+            "server disconnected",
+            "connection reset",
+            "broken pipe",
+            "eof occurred",
+            "connectionaborted",
+            "remotely closed",
+        )
+    )
+
 
 class DatabaseHelper:
     def __init__(self):
         self.supabase: Optional[Client] = None
+        self._reconnect_lock = asyncio.Lock()
         if settings.SUPABASE_URL and settings.SUPABASE_KEY:
             try:
-                self.supabase = create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY)
+                self.supabase = _create_supabase_client()
             except Exception as e:
                 logger.warning(f"Failed to initialize Supabase client: {e}")
 
@@ -20,20 +62,69 @@ class DatabaseHelper:
         """Attempt reconnection if client is uninitialized due to transient startup/network errors."""
         if self.supabase is None and settings.SUPABASE_URL and settings.SUPABASE_KEY:
             try:
-                self.supabase = create_client(settings.SUPABASE_URL, settings.SUPABASE_KEY)
+                self.supabase = _create_supabase_client()
                 logger.info("Successfully re-connected to Supabase.")
             except Exception as e:
                 logger.debug(f"Reconnection to Supabase failed: {e}")
         return self.supabase
 
+    async def _reset_client(self, failed_client: Any) -> None:
+        """Rebuild the live Supabase client once per stale connection event."""
+        if "Mock" in type(failed_client).__name__:
+            return
+        if not (settings.SUPABASE_URL and settings.SUPABASE_KEY):
+            return
+        async with self._reconnect_lock:
+            if self.supabase is not failed_client:
+                return
+            try:
+                old_session = getattr(getattr(failed_client, "postgrest", None), "session", None)
+                if isinstance(old_session, httpx.Client):
+                    old_session.close()
+            except Exception:
+                pass
+            try:
+                self.supabase = _create_supabase_client()
+                logger.info("Re-initialized Supabase HTTP/1.1 client pool after transport disconnect.")
+            except Exception as e:
+                logger.warning(f"Supabase client re-initialization failed: {e}")
+
+    async def _run_db(
+        self,
+        op_fn: Callable[[], T],
+        *,
+        default: Any = None,
+        degrade_on_error: bool = False,
+        op_name: str = "db_op",
+    ) -> Any:
+        """Execute a synchronous PostgREST operation in a worker thread with 1 transport retry."""
+        try:
+            return await asyncio.to_thread(op_fn)
+        except Exception as exc:
+            if _is_transient_db_error(exc):
+                current_client = self.supabase
+                logger.warning(f"Transient Supabase error during {op_name} ({exc}); retrying once.")
+                await self._reset_client(current_client)
+                try:
+                    return await asyncio.to_thread(op_fn)
+                except Exception as retry_exc:
+                    exc = retry_exc
+            if degrade_on_error:
+                logger.warning(f"Supabase {op_name} unavailable; using safe default ({exc})")
+                return default
+            raise exc
+
     # Guild Configs
     async def get_guild_config(self, guild_id: str) -> Optional[Dict[str, Any]]:
         if not self.supabase or not guild_id or guild_id == "dm":
             return None
-        res = await asyncio.to_thread(
-            lambda: self.supabase.table("guild_configs").select("*").eq("guild_id", guild_id).execute()
+        res = await self._run_db(
+            lambda: self.supabase.table("guild_configs").select("*").eq("guild_id", guild_id).execute(),
+            default=None,
+            degrade_on_error=True,
+            op_name="get_guild_config",
         )
-        return res.data[0] if res.data else None
+        return res.data[0] if (res and res.data) else None
 
     async def upsert_guild_config(
         self,
@@ -62,19 +153,23 @@ class DatabaseHelper:
             "moderation_enabled": moderation_enabled if moderation_enabled is not None else existing.get("moderation_enabled", False),
             "moderation_sensitivity": moderation_sensitivity or existing.get("moderation_sensitivity", "medium")
         }
-        res = await asyncio.to_thread(
-            lambda: self.supabase.table("guild_configs").upsert(payload).execute()
+        res = await self._run_db(
+            lambda: self.supabase.table("guild_configs").upsert(payload).execute(),
+            op_name="upsert_guild_config",
         )
-        return res.data[0] if res.data else payload
+        return res.data[0] if (res and res.data) else payload
 
     # Channel Profiles
     async def get_channel_profile(self, channel_id: str) -> Optional[Dict[str, Any]]:
         if not self.supabase or not channel_id:
             return None
-        res = await asyncio.to_thread(
-            lambda: self.supabase.table("channel_profiles").select("*").eq("channel_id", channel_id).execute()
+        res = await self._run_db(
+            lambda: self.supabase.table("channel_profiles").select("*").eq("channel_id", channel_id).execute(),
+            default=None,
+            degrade_on_error=True,
+            op_name="get_channel_profile",
         )
-        return res.data[0] if res.data else None
+        return res.data[0] if (res and res.data) else None
 
     async def upsert_channel_profile(
         self, channel_id: str, guild_id: str, operating_mode: str,
@@ -98,8 +193,9 @@ class DatabaseHelper:
         # Ensure parent guild_config exists first
         if guild_id:
             try:
-                await asyncio.to_thread(
-                    lambda: self.supabase.table("guild_configs").upsert({"guild_id": guild_id, "guild_name": f"Guild {guild_id}"}).execute()
+                await self._run_db(
+                    lambda: self.supabase.table("guild_configs").upsert({"guild_id": guild_id, "guild_name": f"Guild {guild_id}"}).execute(),
+                    op_name="auto_upsert_guild",
                 )
             except Exception as e:
                 logger.debug(f"Guild auto-upsert skipped for {guild_id}: {e}")
@@ -113,10 +209,11 @@ class DatabaseHelper:
             "thinking_enabled": thinking_enabled,
             "auto_code_test_mode": auto_code_test_mode if auto_code_test_mode in ("off", "auto", "always") else "off",
         }
-        res = await asyncio.to_thread(
-            lambda: self.supabase.table("channel_profiles").upsert(payload).execute()
+        res = await self._run_db(
+            lambda: self.supabase.table("channel_profiles").upsert(payload).execute(),
+            op_name="upsert_channel_profile",
         )
-        return res.data[0] if res.data else payload
+        return res.data[0] if (res and res.data) else payload
 
     async def set_channel_thinking(self, channel_id: str, guild_id: str, enabled: bool) -> Dict[str, Any]:
         """Set only the thinking_enabled flag on a channel profile, preserving all other settings."""
@@ -125,8 +222,9 @@ class DatabaseHelper:
         # Ensure guild exists
         if guild_id:
             try:
-                await asyncio.to_thread(
-                    lambda: self.supabase.table("guild_configs").upsert({"guild_id": guild_id, "guild_name": f"Guild {guild_id}"}).execute()
+                await self._run_db(
+                    lambda: self.supabase.table("guild_configs").upsert({"guild_id": guild_id, "guild_name": f"Guild {guild_id}"}).execute(),
+                    op_name="auto_upsert_guild",
                 )
             except Exception as e:
                 logger.debug(f"Guild auto-upsert skipped for {guild_id}: {e}")
@@ -134,8 +232,11 @@ class DatabaseHelper:
         existing = await self.get_channel_profile(channel_id) or {}
         if existing:
             changed = {"thinking_enabled": enabled}
-            result = await asyncio.to_thread(lambda: self.supabase.table("channel_profiles").update(changed).eq("channel_id", channel_id).execute())
-            return result.data[0] if result.data else {**existing, **changed}
+            result = await self._run_db(
+                lambda: self.supabase.table("channel_profiles").update(changed).eq("channel_id", channel_id).execute(),
+                op_name="set_channel_thinking",
+            )
+            return result.data[0] if (result and result.data) else {**existing, **changed}
         payload = {
             "channel_id": channel_id,
             "guild_id": existing.get("guild_id", guild_id or "dm"),
@@ -146,10 +247,11 @@ class DatabaseHelper:
             "thinking_enabled": enabled,
             "auto_code_test_mode": existing.get("auto_code_test_mode", "off"),
         }
-        res = await asyncio.to_thread(
-            lambda: self.supabase.table("channel_profiles").upsert(payload).execute()
+        res = await self._run_db(
+            lambda: self.supabase.table("channel_profiles").upsert(payload).execute(),
+            op_name="set_channel_thinking_upsert",
         )
-        return res.data[0] if res.data else payload
+        return res.data[0] if (res and res.data) else payload
 
     async def set_channel_auto_code_test_mode(self, channel_id: str, guild_id: str, mode: str) -> Dict[str, Any]:
         """Set auto_code_test_mode ('off', 'auto', 'always') on a channel profile, preserving other settings."""
@@ -162,8 +264,9 @@ class DatabaseHelper:
 
         if guild_id:
             try:
-                await asyncio.to_thread(
-                    lambda: self.supabase.table("guild_configs").upsert({"guild_id": guild_id, "guild_name": f"Guild {guild_id}"}).execute()
+                await self._run_db(
+                    lambda: self.supabase.table("guild_configs").upsert({"guild_id": guild_id, "guild_name": f"Guild {guild_id}"}).execute(),
+                    op_name="auto_upsert_guild",
                 )
             except Exception as e:
                 logger.debug(f"Guild auto-upsert skipped for {guild_id}: {e}")
@@ -171,8 +274,11 @@ class DatabaseHelper:
         existing = await self.get_channel_profile(channel_id) or {}
         if existing:
             changed = {"auto_code_test_mode": valid_mode}
-            result = await asyncio.to_thread(lambda: self.supabase.table("channel_profiles").update(changed).eq("channel_id", channel_id).execute())
-            return result.data[0] if result.data else {**existing, **changed}
+            result = await self._run_db(
+                lambda: self.supabase.table("channel_profiles").update(changed).eq("channel_id", channel_id).execute(),
+                op_name="set_channel_auto_code_test_mode",
+            )
+            return result.data[0] if (result and result.data) else {**existing, **changed}
         payload = {
             "channel_id": channel_id,
             "guild_id": existing.get("guild_id", guild_id or "dm"),
@@ -183,18 +289,20 @@ class DatabaseHelper:
             "thinking_enabled": existing.get("thinking_enabled", False),
             "auto_code_test_mode": valid_mode,
         }
-        res = await asyncio.to_thread(
-            lambda: self.supabase.table("channel_profiles").upsert(payload).execute()
+        res = await self._run_db(
+            lambda: self.supabase.table("channel_profiles").upsert(payload).execute(),
+            op_name="set_channel_auto_code_test_mode_upsert",
         )
-        return res.data[0] if res.data else payload
+        return res.data[0] if (res and res.data) else payload
 
     async def delete_channel_profile(self, channel_id: str) -> bool:
         """Deletes a channel-specific profile override so the channel inherits server defaults."""
         if not self.supabase or not channel_id:
             return False
         try:
-            await asyncio.to_thread(
-                lambda: self.supabase.table("channel_profiles").delete().eq("channel_id", channel_id).execute()
+            await self._run_db(
+                lambda: self.supabase.table("channel_profiles").delete().eq("channel_id", channel_id).execute(),
+                op_name="delete_channel_profile",
             )
             return True
         except Exception as e:
@@ -205,10 +313,13 @@ class DatabaseHelper:
     async def get_model_selection(self, channel_id: str) -> Optional[Dict[str, Any]]:
         if not self.supabase or not channel_id:
             return None
-        res = await asyncio.to_thread(
-            lambda: self.supabase.table("model_selection").select("*").eq("channel_id", channel_id).execute()
+        res = await self._run_db(
+            lambda: self.supabase.table("model_selection").select("*").eq("channel_id", channel_id).execute(),
+            default=None,
+            degrade_on_error=True,
+            op_name="get_model_selection",
         )
-        return res.data[0] if res.data else None
+        return res.data[0] if (res and res.data) else None
 
     async def upsert_model_selection(
         self, channel_id: str, tier: int, provider: str, model_name: str, updated_by: str = ""
@@ -222,18 +333,20 @@ class DatabaseHelper:
             "model_name": model_name,
             "updated_by": updated_by
         }
-        res = await asyncio.to_thread(
-            lambda: self.supabase.table("model_selection").upsert(payload).execute()
+        res = await self._run_db(
+            lambda: self.supabase.table("model_selection").upsert(payload).execute(),
+            op_name="upsert_model_selection",
         )
-        return res.data[0] if res.data else payload
+        return res.data[0] if (res and res.data) else payload
 
     async def delete_model_selection(self, channel_id: str) -> bool:
         """Deletes a channel-specific model selection override so the channel inherits server defaults."""
         if not self.supabase or not channel_id:
             return False
         try:
-            await asyncio.to_thread(
-                lambda: self.supabase.table("model_selection").delete().eq("channel_id", channel_id).execute()
+            await self._run_db(
+                lambda: self.supabase.table("model_selection").delete().eq("channel_id", channel_id).execute(),
+                op_name="delete_model_selection",
             )
             return True
         except Exception as e:
@@ -248,10 +361,13 @@ class DatabaseHelper:
         """Recency-based fallback fetch (used when embeddings are unavailable)."""
         if not self.supabase:
             return []
-        res = await asyncio.to_thread(
-            lambda: self.supabase.table("user_memories").select("*").eq("user_id", user_id).order("created_at", desc=True).limit(limit).execute()
+        res = await self._run_db(
+            lambda: self.supabase.table("user_memories").select("*").eq("user_id", user_id).order("created_at", desc=True).limit(limit).execute(),
+            default=None,
+            degrade_on_error=True,
+            op_name="get_user_memories",
         )
-        return res.data or []
+        return res.data if (res and res.data) else []
 
     async def search_user_memories_by_vector(
         self,
@@ -268,7 +384,7 @@ class DatabaseHelper:
         if not self.supabase:
             return []
         try:
-            rpc_res = await asyncio.to_thread(
+            rpc_res = await self._run_db(
                 lambda: self.supabase.rpc(
                     "match_user_memories",
                     {
@@ -277,9 +393,10 @@ class DatabaseHelper:
                         "match_threshold": threshold,
                         "match_count": limit
                     }
-                ).execute()
+                ).execute(),
+                op_name="match_user_memories",
             )
-            if rpc_res.data:
+            if rpc_res and rpc_res.data:
                 return rpc_res.data
         except Exception as rpc_err:
             logger.info(f"match_user_memories RPC fallback for user {user_id}: {rpc_err}")

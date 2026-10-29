@@ -14,7 +14,7 @@ from backend.agent.capability_router import capability_router, CapabilityRouter
 from backend.chat.context_builder import context_builder, ChatContext, ChatContextBuilder
 from backend.parsers.file_parser import extract_generated_files
 from backend.integrations.web_search import web_search_engine
-from backend.search.service import search_service
+from backend.search.service import search_service, should_deep_search
 from backend.memory.metrics import log_request_metric
 from backend.memory.episodic import extract_and_store_user_memories
 from backend.security.sanitizer import sanitize_secrets
@@ -40,18 +40,75 @@ class ChatOrchestrator:
         self.agent_runtime = runtime or agent_runtime
         self.capability_router = cap_router or capability_router
 
+    @staticmethod
+    def _extract_last_user_text(req: Any) -> str:
+        sq = getattr(req, "search_query", None)
+        if isinstance(sq, str) and sq.strip():
+            return sq
+        msgs = getattr(req, "messages", None)
+        if isinstance(msgs, list):
+            for m in reversed(msgs):
+                if isinstance(m, dict) and m.get("role") == "user":
+                    content = m.get("content", "")
+                    if isinstance(content, str):
+                        return content
+        return ""
+
+    @classmethod
+    def _is_deep_research_request(cls, req: Any) -> bool:
+        if bool(getattr(req, "deep_search", False)) is True:
+            return True
+        if getattr(req, "enable_web_search", None) is False:
+            return False
+        return should_deep_search(cls._extract_last_user_text(req))
+
+    @staticmethod
+    def _get_fallback_candidates(provider: str, model_name: str) -> list[tuple[str, str]]:
+        """Build ordered Gemini fallback candidates, avoiding repeating the failed model."""
+        if not settings.GEMINI_API_KEY:
+            return []
+        curr = ((provider or "").lower().strip(), (model_name or "").strip())
+        primary_fb = (getattr(settings, "GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite") or "gemini-3.1-flash-lite").strip()
+        secondary_fb = (getattr(settings, "GEMINI_SECONDARY_FALLBACK_MODEL", "gemini-2.5-flash") or "").strip()
+
+        candidates: list[tuple[str, str]] = []
+        if primary_fb and ("gemini", primary_fb) != curr:
+            candidates.append(("gemini", primary_fb))
+        if secondary_fb and ("gemini", secondary_fb) != curr and ("gemini", secondary_fb) not in candidates:
+            candidates.append(("gemini", secondary_fb))
+        return candidates
+
+    @staticmethod
+    def _compute_primary_attempt_timeout(
+        deep: bool,
+        file_generation: bool,
+        has_fallbacks: bool,
+        deadline: Optional[float],
+    ) -> Optional[float]:
+        """Cap primary provider wait time so hung upstreams trigger fallback before the 504 deadline."""
+        if file_generation or not has_fallbacks:
+            return None
+        cap = settings.PROVIDER_DEEP_CALL_TIMEOUT_SECONDS if deep else settings.PROVIDER_CALL_TIMEOUT_SECONDS
+        if deadline is not None:
+            remaining = max(0.05, deadline - time.monotonic())
+            reserve = min(40.0 if deep else 25.0, remaining * 0.4)
+            return max(0.05, min(cap, remaining - reserve))
+        return max(0.05, cap)
+
     async def run(self, req: Any, background_tasks: BackgroundTasks) -> Dict[str, Any]:
         from backend.memory.usage import usage_records
         records = []
         request_id = f"req_{uuid.uuid4().hex[:10]}"
         started = time.monotonic()
         token = usage_records.set(records)
-        deep = bool(req.deep_search)
+        deep = self._is_deep_research_request(req)
         file_generation = getattr(req, 'file_generation', False) is True
         limit = settings.FILE_GENERATION_TIMEOUT_SECONDS if file_generation else (settings.AGENT_DEEP_RESEARCH_TIMEOUT_SECONDS if deep else settings.AGENT_TOTAL_TIMEOUT_SECONDS)
+        effective_timeout = max(.01, min(limit, 600 if file_generation else (180 if deep else 90)))
+        deadline = started + effective_timeout
         try:
-            async with asyncio.timeout(max(.01, min(limit, 600 if file_generation else (180 if deep else 90)))):
-                return await self._run(req, background_tasks, request_id)
+            async with asyncio.timeout(effective_timeout):
+                return await self._run(req, background_tasks, request_id, deep=deep, deadline=deadline)
         except TimeoutError:
             await self._record_failure(req, records, request_id, started, 'timeout')
             raise HTTPException(status_code=504, detail='Request deadline exceeded. Any completed external actions will not be replayed.')
@@ -73,9 +130,19 @@ class ChatOrchestrator:
         except Exception:
             logger.warning('Failure metric unavailable request_id=%s status=%s',request_id,status)
 
-    async def _run(self, req: Any, background_tasks: BackgroundTasks, request_id: str) -> Dict[str, Any]:
+    async def _run(
+        self,
+        req: Any,
+        background_tasks: BackgroundTasks,
+        request_id: str,
+        *,
+        deep: Optional[bool] = None,
+        deadline: Optional[float] = None,
+    ) -> Dict[str, Any]:
         """Execute chat completion request."""
         start_time = time.time()
+        effective_deep = self._is_deep_research_request(req) if deep is None else deep
+        file_generation = getattr(req, "file_generation", False) is True
         ctx: ChatContext = await self.context_builder.build(req)
 
         provider = ctx.provider
@@ -98,15 +165,15 @@ class ChatOrchestrator:
 
         # Route Path: Bounded Agent Runtime (v4)
         runtime_enabled = ctx.agent_runtime_enabled if ctx.agent_runtime_enabled is not None else feature_enabled('agent',req.channel_id,req.guild_id)
-        runtime_enabled = runtime_enabled and supports_native_tools(provider, model_name) and getattr(req, "file_generation", False) is not True
+        runtime_enabled = runtime_enabled and supports_native_tools(provider, model_name) and not file_generation
         evidence_urls = set()
         search_error = None
         incomplete = False
-        configured_steps = settings.AGENT_DEEP_MAX_TOOL_STEPS if req.deep_search else settings.AGENT_MAX_TOOL_STEPS
+        configured_steps = settings.AGENT_DEEP_MAX_TOOL_STEPS if effective_deep else settings.AGENT_MAX_TOOL_STEPS
         step_limit = max(0, min(configured_steps, 8))
         # Retrieval has one owner for every provider and both HTTP response modes.
         retrieval_requested = req.enable_web_search is not False and (
-            ctx.enable_search or req.deep_search or req.search_query or
+            ctx.enable_search or effective_deep or req.search_query or
             (req.search_category and req.search_category != "all")
         )
         if retrieval_requested and step_limit == 0:
@@ -119,7 +186,7 @@ class ChatOrchestrator:
                 if match:
                     query = match.group(1)
                 data = await search_service.search_and_fetch(
-                    query=query, max_results=5, fetch_top_n=5 if req.deep_search else 2,
+                    query=query, max_results=5, fetch_top_n=5 if effective_deep else 2,
                     category=req.search_category or "all",
                 )
                 search_calls += data.get("search_calls", 1)
@@ -143,6 +210,11 @@ class ChatOrchestrator:
                     target["content"] += "\n\n" + fence_tool_data("web.fetch", result.content if result.success else "Page retrieval failed.")
                     tool_trace.append({"tool": "web.fetch", "success": result.success, "duration_ms": 0})
         remaining_steps = max(0, step_limit - tool_steps)
+        fallback_candidates = self._get_fallback_candidates(provider, model_name)
+        primary_timeout = self._compute_primary_attempt_timeout(
+            effective_deep, file_generation, bool(fallback_candidates), deadline
+        )
+
         if runtime_enabled:
             logger.debug("Executing request via v4 Bounded Agent Runtime.")
             selected_tools = self.capability_router.select_tools(
@@ -150,7 +222,7 @@ class ChatOrchestrator:
                 provider=provider,
                 model_name=model_name,
                 enable_web_search=req.enable_web_search,
-                deep_search=bool(req.deep_search),
+                deep_search=effective_deep,
                 search_query=req.search_query,
                 allow_code_exec=ctx.allow_code_exec,
                 auto_code_test_mode=ctx.auto_code_test_mode,
@@ -160,68 +232,35 @@ class ChatOrchestrator:
             selected_tools = [t for t in selected_tools if (t.source != 'mcp' or mcp_enabled) and not (retrieval_requested and t.name.startswith('web.'))]
 
             try:
-                run_res: AgentRunResult = await self.agent_runtime.run(
-                    messages=ctx.working_messages,
-                    provider=provider,
-                    model_name=model_name,
-                    system_prompt=ctx.persona,
-                    temperature=ctx.temperature,
-                    media_parts=ctx.media_parts,
-                    tools=selected_tools,
-                    channel_id=req.channel_id,
-                    user_id=req.user_id,
-                    guild_id=req.guild_id,
-                    operating_mode=ctx.mode,
-                    allow_code_exec=ctx.allow_code_exec,
-                    auto_code_test_mode=ctx.auto_code_test_mode,
-                    thinking_enabled=ctx.thinking_enabled,
-                    deep_search=bool(req.deep_search),
-                    max_steps=remaining_steps,
-                )
-                incomplete = run_res.incomplete
-                raw_response_text = run_res.final_response
-                tool_trace += run_res.tool_trace
-                tool_steps += run_res.tool_steps
-                search_calls += run_res.search_calls
-                pages_fetched += run_res.pages_fetched
-                sandbox_calls = run_res.sandbox_calls
-                mcp_calls = run_res.mcp_calls
-                tool_failures += run_res.tool_failures
-                input_tokens = run_res.input_tokens
-                output_tokens = run_res.output_tokens
-                agent_run_id = run_res.agent_run_id
-                agent_duration_ms = run_res.duration_ms
-            except Exception as runtime_err:
-                # Graceful fallback to Gemini if secondary provider fails
-                if provider != "gemini" and settings.GEMINI_API_KEY:
-                    logger.warning(
-                        f"Agent runtime failed with provider '{provider}' ({runtime_err}). "
-                        "Falling back to Gemini 2.5 Flash."
-                    )
-                    provider = "gemini"
-                    model_name = "gemini-2.5-flash"
-                    was_fallback = True
-
-                    gemini_tools = self.capability_router.select_tools(
-                        messages=req.messages,
-                        provider="gemini",
-                        model_name="gemini-2.5-flash",
-                        enable_web_search=req.enable_web_search,
-                        deep_search=bool(req.deep_search),
-                        search_query=req.search_query,
-                        allow_code_exec=ctx.allow_code_exec,
-                        auto_code_test_mode=ctx.auto_code_test_mode,
-                        guild_id=req.guild_id,
-                    )
-                    gemini_tools = [t for t in gemini_tools if t.risk == 'read' and (t.source != 'mcp' or mcp_enabled) and not (retrieval_requested and t.name.startswith('web.'))]
+                if primary_timeout is not None:
+                    async with asyncio.timeout(primary_timeout):
+                        run_res: AgentRunResult = await self.agent_runtime.run(
+                            messages=ctx.working_messages,
+                            provider=provider,
+                            model_name=model_name,
+                            system_prompt=ctx.persona,
+                            temperature=ctx.temperature,
+                            media_parts=ctx.media_parts,
+                            tools=selected_tools,
+                            channel_id=req.channel_id,
+                            user_id=req.user_id,
+                            guild_id=req.guild_id,
+                            operating_mode=ctx.mode,
+                            allow_code_exec=ctx.allow_code_exec,
+                            auto_code_test_mode=ctx.auto_code_test_mode,
+                            thinking_enabled=ctx.thinking_enabled,
+                            deep_search=effective_deep,
+                            max_steps=remaining_steps,
+                        )
+                else:
                     run_res = await self.agent_runtime.run(
                         messages=ctx.working_messages,
-                        provider="gemini",
-                        model_name="gemini-2.5-flash",
+                        provider=provider,
+                        model_name=model_name,
                         system_prompt=ctx.persona,
                         temperature=ctx.temperature,
                         media_parts=ctx.media_parts,
-                        tools=gemini_tools,
+                        tools=selected_tools,
                         channel_id=req.channel_id,
                         user_id=req.user_id,
                         guild_id=req.guild_id,
@@ -229,24 +268,76 @@ class ChatOrchestrator:
                         allow_code_exec=ctx.allow_code_exec,
                         auto_code_test_mode=ctx.auto_code_test_mode,
                         thinking_enabled=ctx.thinking_enabled,
-                        deep_search=bool(req.deep_search),
+                        deep_search=effective_deep,
                         max_steps=remaining_steps,
                     )
-                    incomplete = run_res.incomplete
-                    raw_response_text = run_res.final_response
-                    tool_trace += run_res.tool_trace
-                    tool_steps += run_res.tool_steps
-                    search_calls += run_res.search_calls
-                    pages_fetched += run_res.pages_fetched
-                    sandbox_calls = run_res.sandbox_calls
-                    mcp_calls = run_res.mcp_calls
-                    tool_failures += run_res.tool_failures
-                    input_tokens = run_res.input_tokens
-                    output_tokens = run_res.output_tokens
-                    agent_run_id = run_res.agent_run_id
-                    agent_duration_ms = run_res.duration_ms
-                else:
+            except Exception as runtime_err:
+                if not fallback_candidates:
                     raise runtime_err
+
+                last_err: Exception = runtime_err
+                run_res = None  # type: ignore[assignment]
+                for fb_provider, fb_model in fallback_candidates:
+                    logger.warning(
+                        f"Agent runtime failed with {provider}/{model_name} ({last_err}). "
+                        f"Falling back to {fb_provider}/{fb_model}."
+                    )
+                    gemini_tools = self.capability_router.select_tools(
+                        messages=req.messages,
+                        provider=fb_provider,
+                        model_name=fb_model,
+                        enable_web_search=req.enable_web_search,
+                        deep_search=effective_deep,
+                        search_query=req.search_query,
+                        allow_code_exec=ctx.allow_code_exec,
+                        auto_code_test_mode=ctx.auto_code_test_mode,
+                        guild_id=req.guild_id,
+                    )
+                    gemini_tools = [t for t in gemini_tools if t.risk == 'read' and (t.source != 'mcp' or mcp_enabled) and not (retrieval_requested and t.name.startswith('web.'))]
+                    try:
+                        run_res = await self.agent_runtime.run(
+                            messages=ctx.working_messages,
+                            provider=fb_provider,
+                            model_name=fb_model,
+                            system_prompt=ctx.persona,
+                            temperature=ctx.temperature,
+                            media_parts=ctx.media_parts,
+                            tools=gemini_tools,
+                            channel_id=req.channel_id,
+                            user_id=req.user_id,
+                            guild_id=req.guild_id,
+                            operating_mode=ctx.mode,
+                            allow_code_exec=ctx.allow_code_exec,
+                            auto_code_test_mode=ctx.auto_code_test_mode,
+                            thinking_enabled=ctx.thinking_enabled,
+                            deep_search=effective_deep,
+                            max_steps=remaining_steps,
+                        )
+                        provider = fb_provider
+                        model_name = fb_model
+                        was_fallback = True
+                        break
+                    except Exception as fb_err:
+                        last_err = fb_err
+                        provider = fb_provider
+                        model_name = fb_model
+
+                if run_res is None:
+                    raise last_err
+
+            incomplete = run_res.incomplete
+            raw_response_text = run_res.final_response
+            tool_trace += run_res.tool_trace
+            tool_steps += run_res.tool_steps
+            search_calls += run_res.search_calls
+            pages_fetched += run_res.pages_fetched
+            sandbox_calls = run_res.sandbox_calls
+            mcp_calls = run_res.mcp_calls
+            tool_failures += run_res.tool_failures
+            input_tokens = run_res.input_tokens
+            output_tokens = run_res.output_tokens
+            agent_run_id = run_res.agent_run_id
+            agent_duration_ms = run_res.duration_ms
 
         # Route Path: Legacy v3 Generation (Backward Compatibility)
         else:
@@ -254,36 +345,62 @@ class ChatOrchestrator:
             pass_enable_search = False
 
             try:
-                raw_response_text = await self.model_router.generate(
-                    messages=ctx.working_messages,
-                    provider=provider,
-                    model_name=model_name,
-                    system_prompt=ctx.persona,
-                    temperature=ctx.temperature,
-                    media_parts=ctx.media_parts,
-                    enable_search=pass_enable_search,
-                    thinking_enabled=ctx.thinking_enabled,
-                )
-            except Exception as prov_err:
-                if provider != "gemini" and settings.GEMINI_API_KEY:
-                    logger.warning(
-                        f"Provider '{provider}' failed ({prov_err}). Gracefully falling back to Gemini 2.5 Flash."
-                    )
-                    provider = "gemini"
-                    model_name = "gemini-2.5-flash"
-                    was_fallback = True
+                if primary_timeout is not None:
+                    async with asyncio.timeout(primary_timeout):
+                        raw_response_text = await self.model_router.generate(
+                            messages=ctx.working_messages,
+                            provider=provider,
+                            model_name=model_name,
+                            system_prompt=ctx.persona,
+                            temperature=ctx.temperature,
+                            media_parts=ctx.media_parts,
+                            enable_search=pass_enable_search,
+                            thinking_enabled=ctx.thinking_enabled,
+                        )
+                else:
                     raw_response_text = await self.model_router.generate(
                         messages=ctx.working_messages,
-                        provider="gemini",
-                        model_name="gemini-2.5-flash",
+                        provider=provider,
+                        model_name=model_name,
                         system_prompt=ctx.persona,
                         temperature=ctx.temperature,
                         media_parts=ctx.media_parts,
                         enable_search=pass_enable_search,
                         thinking_enabled=ctx.thinking_enabled,
                     )
-                else:
+            except Exception as prov_err:
+                if not fallback_candidates:
                     raise prov_err
+
+                last_err = prov_err
+                raw_response_text = None  # type: ignore[assignment]
+                for fb_provider, fb_model in fallback_candidates:
+                    logger.warning(
+                        f"Provider '{provider}' ('{model_name}') failed ({last_err}). "
+                        f"Gracefully falling back to {fb_provider}/{fb_model}."
+                    )
+                    try:
+                        raw_response_text = await self.model_router.generate(
+                            messages=ctx.working_messages,
+                            provider=fb_provider,
+                            model_name=fb_model,
+                            system_prompt=ctx.persona,
+                            temperature=ctx.temperature,
+                            media_parts=ctx.media_parts,
+                            enable_search=pass_enable_search,
+                            thinking_enabled=ctx.thinking_enabled,
+                        )
+                        provider = fb_provider
+                        model_name = fb_model
+                        was_fallback = True
+                        break
+                    except Exception as fb_err:
+                        last_err = fb_err
+                        provider = fb_provider
+                        model_name = fb_model
+
+                if raw_response_text is None:
+                    raise last_err
 
         if search_error:
             raw_response_text += "\n\nLive research unavailable; current sources could not be verified."
