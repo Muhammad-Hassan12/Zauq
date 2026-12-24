@@ -14,6 +14,12 @@ class Settings(BaseSettings):
     DO_MODEL_ACCESS_KEY: str = ""
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     KAGGLE_TUNNEL_URL: str = ""
+    KAGGLE_API_KEY: str = ""
+    TIER3_ALLOWED_HOSTS: str = ""            # Optional CSV host suffix allowlist (blank = any SSRF-verified HTTPS host)
+    AUXILIARY_MODEL: str = ""                # Cheap model for background memory extraction & moderation (defaults to GEMINI_FALLBACK_MODEL)
+    LORE_MATCH_THRESHOLD: float = 0.58       # Cosine similarity threshold for server/global lore RAG
+    MEMORY_EXTRACTION_MIN_CHARS: int = 25    # Skip background memory extraction on trivial short messages
+    DISCORD_MAX_MENTIONS_PER_REPLY: int = 3  # Hard cap on distinct Discord user mentions per bot reply
 
     # Database
     SUPABASE_URL: str = ""
@@ -47,6 +53,22 @@ class Settings(BaseSettings):
     WEB_FETCH_MAX_PAGES: int = 3
     WEB_JINA_TIMEOUT_SECONDS: float = 8.0
     GEMINI_NATIVE_GROUNDING_ENABLED: bool = False
+    AUTO_SEARCH_MODE: str = "smart"          # "off" | "strict" | "smart" | "legacy"
+    AUTO_SEARCH_CLASSIFIER_ENABLED: bool = True
+    AUTO_SEARCH_CLASSIFIER_TIMEOUT_SECONDS: float = 4.0
+    AUTO_SEARCH_MAX_CALLS_NORMAL: int = 1
+    AUTO_SEARCH_MAX_CALLS_DEEP: int = 3
+    SERPER_DAILY_CALL_LIMIT: int = 50        # 0 = unlimited uncached calls/UTC day
+    SERPER_AUTO_RESERVE_PERCENT: int = 20    # Reserved for explicit /search commands
+    SERPER_QUERY_NUM_RESULTS: int = 10       # Serper returns up to 10 results/credit
+    WEB_FETCH_CACHE_TTL_SECONDS: int = 900
+    JINA_API_KEY: str = ""
+    JINA_CIRCUIT_BREAKER_THRESHOLD: int = 2
+    JINA_CIRCUIT_BREAKER_COOLDOWN_SECONDS: int = 180
+    RESEARCH_PLANNER_ENABLED: bool = True
+    AGENT_DEEP_FOLLOWUP_SEARCHES: int = 1
+    AGENT_DEEP_FOLLOWUP_FETCHES: int = 2
+    SEARCH_ENABLE_NATIVE_ARXIV: bool = True
 
     # ── v4 MCP ────────────────────────────────────────────────────────────────
     MCP_ENABLED: bool = False

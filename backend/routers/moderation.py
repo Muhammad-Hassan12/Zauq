@@ -62,17 +62,12 @@ async def update_moderation_settings(req: ModerationSettingsRequest):
     if not db_helper.supabase:
         return {"status": "success"}
 
-    payload = {
-        "guild_id": req.guild_id,
-        "guild_name": f"Guild {req.guild_id}",
-        "moderation_enabled": req.enabled,
-        "moderation_sensitivity": req.sensitivity or "medium"
-    }
-
-    res = await asyncio.to_thread(
-        lambda: db_helper.supabase.table("guild_configs").upsert(payload).execute()
+    res = await db_helper.upsert_guild_config(
+        guild_id=req.guild_id,
+        moderation_enabled=req.enabled,
+        moderation_sensitivity=req.sensitivity or "medium",
     )
-    return {"status": "success", "data": res.data}
+    return {"status": "success", "data": res}
 
 @router.get("/log")
 async def get_moderation_log(guild_id: str = Query(..., max_length=30), limit: int = Query(default=10, ge=1, le=100)):

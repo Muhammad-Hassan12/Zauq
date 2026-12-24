@@ -1,10 +1,18 @@
-# Using Zauq v4
+# Using Zauq v4.5.0
 
-Mention Zauq, reply directly to its message, send it a DM or use a conversation thread. Ordinary conversation does not require slash commands. Attach a supported document, image or voice note to ask about it. Availability, stored settings and remote services depend on the operator's deployment.
+Mention Zauq, reply directly to its message, send it a DM or talk inside a thread where Zauq is mentioned, replied to, or owns the thread (unrelated human threads are ignored). Ordinary conversation does not require slash commands. In group channels, Zauq recognizes active speakers by username and display name, resolves incoming `<@user_id>` mentions, and can safely ping known participants (up to `3` per reply; `@everyone`, `@here`, role pings, and unknown IDs are always blocked). Attach a supported document, image or voice note to ask about it. Availability, stored settings and remote services depend on the operator's deployment.
 
-## Model and mode controls
+## Model, tunnel, persona and mode controls
 
-`/model status` reports the selected provider/model and whether it came from the channel or server. `/model set` takes a tier, provider, optional model ID and channel/server scope; `/model reset` removes the channel override. Model resolution is channel → server → system default. A valid custom model ID is accepted, but account availability is checked by the provider when used, not by autocomplete.
+`/model status` reports the selected provider/model, scope (channel/server/system), and active Tier-3 tunnel host when configured. `/model set` takes a tier, provider, optional model ID, optional Tier-3 `tunnel_url`, and channel/server scope; `/model reset` removes the channel override (and its channel-scoped tunnel URL). Model resolution is channel → server → system default. A valid custom model ID is accepted, but account availability is checked by the provider when used, not by autocomplete.
+
+For rotating Tier-3 GPU endpoints (e.g., Cloudflare quick tunnels, ngrok, vLLM, or Ollama tunnels), administrators can connect them **without editing `.env` or restarting**:
+- Slash command: `/model tunnel url:https://xxx.trycloudflare.com scope:Channel|Server [model_name] [activate:true]`
+- Admin chat shortcut: `@Zauq set tunnel https://xxx.trycloudflare.com` (append `for server` for server-wide default)
+
+Tier-3 URLs must use `https://`, pass SSRF public-IP checks (and optional `TIER3_ALLOWED_HOSTS`), and pass a live `/v1/models` or `/health` probe. Hosted models are auto-detected from `/v1/models` when omitted. Resolution follows **channel override → server default → `.env KAGGLE_TUNNEL_URL`**.
+
+`/persona set`, `/persona preset` (`Company Dev`, `Study Tutor`, `Strict Concise`, `Bilingual Hangout`), `/persona view`, and `/persona reset` manage a channel's custom system prompt while keeping all security policies active. Default Dev and Hangout personas are neutral open-source prompts; store any creator or organization facts on your instance via `/remember` (e.g., `scope:Global` or `scope:Server`).
 
 | Tier | Providers |
 | --- | --- |
@@ -22,11 +30,23 @@ Model IDs and lifecycle change. Gemini 2.5 API access is restricted to existing 
 
 ## Web research
 
-Use `/search query:your question deep:false` for a quick lookup, or `deep:true` for deeper research. Categories are `all`, `github`, `arxiv`, `docs`, `wikipedia` and `news`. The command defaults to deep research; choose false when speed is preferable.
+Use `/search query:your question deep:false` for a quick lookup, or `deep:true` for deeper research. Categories are `all`, `github`, `arxiv`, `docs`, `wikipedia` and `news`. The command defaults to deep research; choose false when speed is preferable. Each `/search` response also attaches interactive buttons (restricted to the initiator or an admin): **Sources** (0 extra credits), **Dig Deeper** (on quick searches), and **Refresh** (bypasses cache while obeying Serper quota).
 
-Quick research performs one query and visits at most two pages. Deep research performs up to three complementary queries, with one fallback for an empty result set, and visits at most five unique pages. Serper credentials are required; unavailable search is disclosed instead of presented as live evidence. Page failures may degrade to labeled search snippets, which are not verified page content. Citations are restricted to retrieved sources; retrieval does not itself prove every generated claim.
+Quick research performs one query (requesting up to 10 ranked candidates for better filtering) and visits at most two pages. Deep research plans up to three complementary, domain-neutral queries (with one fallback for an empty result set), fuses results across queries with URL canonicalization, Reciprocal Rank Fusion and domain diversity, and fetches up to five unique pages with bounded backfill when a page fails or hits a bot wall. PDFs and arXiv links are extracted cleanly, dates and structured SERP summaries are preserved, and sources are labeled `[S1]`, `[S2]`, … as either fetched pages or search snippets only. `/search` splits long answers on paragraph/line boundaries so links are never cut mid-URL, and shows query count, fetched pages, provider, cache status, degraded-snippet notices and daily Serper quota in the footer.
 
-Normal chat uses the same retrieval service when a request needs current information. API clients can explicitly set `enable_web_search:false` to prevent search and URL fetching. Search is independent of the agent master switch, so basic retrieval remains available with the agent disabled.
+For `category:arxiv`, Zauq runs in **hybrid mode** when `SEARCH_ENABLE_NATIVE_ARXIV=true`: exact arXiv IDs and focused keyword, title or author queries hit the free public **arXiv Atom API** first (no key, zero Serper credits, full abstract + authors + dates), while fuzzy/comparative queries, empty responses, errors or cooldowns transparently use Serper (`site:arxiv.org ...`). Deep arXiv research can fuse both sources when Serper quota permits.
+
+Serper credentials are required for general web search; unavailable search or exhausted daily quota is disclosed explicitly instead of presented as live evidence. Citations are normalized and restricted to retrieved sources; retrieval does not itself prove every generated claim.
+
+### Smart automatic internet access
+
+In normal chat (`AUTO_SEARCH_MODE=smart`), Zauq chooses *when* live web access is actually required to conserve Serper credits:
+- **Fast skip (0 LLM, 0 Serper):** greetings, general coding/math/writing tasks, fenced/inline code blocks, and questions about uploaded attachments.
+- **Direct fetch (0 Serper):** messages that only ask about a pasted URL fetch that URL directly without searching.
+- **Immediate live triggers:** explicit web requests (`"search online"`, `"look up"`, `"deep research"`) and unambiguous real-time phrases (`"weather in…"`, `"stock price"`, `"breaking news"`, `"latest release of…"`).
+- **Fail-closed micro-classifier:** borderline factual/release questions run a small JSON decision call that defaults to **no search** on ambiguity, errors or timeouts.
+
+Un-cached Serper calls are capped per UTC day (`SERPER_DAILY_CALL_LIMIT`, default `50`), with `SERPER_AUTO_RESERVE_PERCENT` (default `20%`) reserved strictly for explicit `/search` commands. Cache hits and free arXiv lookups do not consume quota. API clients can explicitly set `enable_web_search:false` to prevent all search and URL fetching. Search is independent of the agent master switch, so basic retrieval remains available with the agent disabled.
 
 ## Code execution
 
@@ -56,23 +76,23 @@ Repeated clicks cannot start the same action twice. A claim is an at-most-once a
 
 | Commands | Purpose |
 | --- | --- |
-| `/mode`, `/mode_reset` | Channel/server persona configuration |
-| `/model status`, `/model set`, `/model reset` | Selection and inheritance |
+| `/mode`, `/mode_reset`, `/persona` | Channel/server operating mode and custom channel persona/presets |
+| `/model status`, `/model set`, `/model tunnel`, `/model reset` | Selection, dynamic Tier-3 HTTPS tunnels, and inheritance |
 | `/thinking`, `/info` | Reasoning preference and current engine information |
-| `/search` | Quick/deep web research and category selection |
+| `/search` | Quick/deep web research, category selection, and interactive follow-up buttons |
 | `/run`, `/sandbox status`, `/sandbox auto_mode` | Manual execution and testing policy |
 | `/agent status`, `/agent tools`, `/agent enable` | Runtime status, registry and scoped preference |
 | `/mcp status`, `/mcp tools` | External connection/tool visibility |
 | `/file generate`, `/create_file` | Generate a downloadable standalone file |
 | `/export`, `/summarize` | Export or summarize recent context |
-| `/remember`, `/ingest_repo` | Add server lore or a repository README |
+| `/remember`, `/ingest_repo` | Add server/global lore (retrieved only when relevant) or a repository README |
 | `/github pr`, `/github issue` | Read and summarize GitHub items |
 | `/voice join`, `/voice leave`, `/tts` | Voice-channel connection and speech output |
 | `/image`, `/meme`, `/trivia` | Media and community activities |
 | `/remind`, `/rank`, `/leaderboard`, `/stats` | Reminders, participation and usage statistics |
 | `/moderation enable`, `/moderation sensitivity`, `/moderation log` | Server moderation controls |
-| `/admin memory`, `/admin channels`, `/admin set_role` | Administrative configuration and statistics |
-| `/forget`, `/privacy` | Delete existing episodic facts and inspect disclosure |
+| `/admin health`, `/admin memory`, `/admin channels`, `/admin set_role` | Live diagnostics (providers, quota, migrations, sandbox, tunnel) and admin config |
+| `/memory list`, `/memory delete`, `/forget`, `/privacy` | Inspect/delete individual or all episodic facts and inspect disclosure |
 
 The owner-only `!sync` maintenance command refreshes Discord command registration. Exact availability/permissions are enforced by each command and server configuration. Approval is through buttons; there is no shipped `/approve` command. Deep research uses `/search deep:true`; there is no separate `/research` command.
 
@@ -80,6 +100,6 @@ The owner-only `!sync` maintenance command refreshes Discord command registratio
 
 `/file generate` and `/create_file` use the separate direct-generation timeout and return sanitized download bytes. Documents and model output can be truncated to protect resources; parsing is not lossless for every format. `/api/chat/stream` buffers generation and then chunks the checked answer, so it does not provide incremental token delivery.
 
-`/forget` deletes existing episodic facts only; it is not a permanent opt-out and does not delete Discord history, lore, logs or provider copies. New conversations may produce new facts. Consult [PRIVACY.md](PRIVACY.md) and your operator for broader controls.
+`/memory list` and `/memory delete id:<prefix>` let you inspect and delete individual episodic facts. `/forget` deletes all existing episodic facts only; it is not a permanent opt-out and does not delete Discord history, lore, logs or provider copies. New conversations may produce new facts. Consult [PRIVACY.md](PRIVACY.md) and your operator for broader controls.
 
 For missing tools, inspect `/agent status`, `/mcp status`, guild grants and native model support. For execution failure, inspect permission, auto mode, runner status and the actual stderr/timeout. For a model failure, the operator should check its endpoint, key and account model access. `/stats` estimates use configured model rates and reported usage; unknown costs are not zero, and external service fees are separate.

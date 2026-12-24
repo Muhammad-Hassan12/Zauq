@@ -1,11 +1,18 @@
 import asyncio
 import logging
+import urllib.parse
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from typing import Optional
+from typing import Any, Dict, List, Optional
+from backend.config import settings
 from backend.memory.metrics import get_metrics_summary
 from backend.memory.db import db_helper
 from backend.middleware.admin_auth import require_admin_token
+from backend.models.catalog import list_providers, validate_provider_credentials
+from backend.models.router import model_router
+from backend.search.quota import serper_quota
+from backend.sandbox.code_runner import get_sandbox_status
+from backend.mcp_client.manager import mcp_manager
 
 logger = logging.getLogger("zauq.admin")
 
@@ -138,3 +145,113 @@ async def xp_leaderboard(guild_id: Optional[str] = Query(None, max_length=30), l
     except Exception as e:
         logger.warning(f"Could not fetch XP leaderboard: {e}")
         return {"leaderboard": [], "source": "error", "detail": "Operation failed."}
+
+
+async def _probe_supabase_migrations() -> tuple[bool, List[str]]:
+    """Read-only check for pending v4 migrations (004, 005, 007)."""
+    if not db_helper.supabase:
+        return False, []
+    pending: List[str] = []
+
+    async def _check(fn, migration_name: str) -> None:
+        try:
+            await asyncio.to_thread(fn)
+        except Exception:
+            if migration_name not in pending:
+                pending.append(migration_name)
+
+    await _check(
+        lambda: db_helper.supabase.table("guild_configs").select("guild_id,agent_runtime_enabled,mcp_enabled").limit(1).execute(),
+        "004_v4_rollout.sql",
+    )
+    await _check(
+        lambda: db_helper.supabase.table("channel_profiles").select("channel_id,agent_runtime_enabled,mcp_enabled").limit(1).execute(),
+        "004_v4_rollout.sql",
+    )
+    await _check(
+        lambda: db_helper.supabase.table("request_logs").select("log_id,tool_steps,provider_usage,status").limit(1).execute(),
+        "005_v4_metrics.sql",
+    )
+    await _check(
+        lambda: db_helper.supabase.rpc("v4_metrics_summary", {"requested_guild": None}).execute(),
+        "005_v4_metrics.sql",
+    )
+    await _check(
+        lambda: db_helper.supabase.table("model_selection").select("channel_id,endpoint_url").limit(1).execute(),
+        "007_v4_tier3_endpoints.sql",
+    )
+    await _check(
+        lambda: db_helper.supabase.table("guild_configs").select("guild_id,default_endpoint_url").limit(1).execute(),
+        "007_v4_tier3_endpoints.sql",
+    )
+    return True, pending
+
+
+@router.get("/health")
+async def admin_health(
+    channel_id: Optional[str] = Query(None, max_length=30),
+    guild_id: Optional[str] = Query(None, max_length=30),
+) -> Dict[str, Any]:
+    """Comprehensive non-sensitive operator diagnostics."""
+    providers_map: Dict[str, bool] = {}
+    ep_url, ep_scope = await db_helper.resolve_tier3_endpoint(channel_id, guild_id)
+    for spec in list_providers():
+        ok, _ = validate_provider_credentials(
+            spec.id,
+            endpoint_url=ep_url if spec.id == "kaggle" else None,
+        )
+        providers_map[spec.id] = ok
+
+    db_connected, pending_migrations = await _probe_supabase_migrations()
+    sandbox_info = await get_sandbox_status()
+    mcp_info = mcp_manager.get_status()
+    mcp_servers = mcp_info.get("servers", [])
+
+    tier3_info: Dict[str, Any] = {
+        "configured": bool(ep_url),
+        "scope": ep_scope,
+        "host": (urllib.parse.urlsplit(ep_url).hostname or "").lower() if ep_url else None,
+        "online": None,
+        "detected_model": None,
+    }
+    if ep_url:
+        try:
+            kclient = model_router._get_kaggle_client(tunnel_url=ep_url)
+            is_online, detected_model, probe_err = await kclient.probe(force=False)
+            tier3_info["online"] = is_online
+            tier3_info["detected_model"] = detected_model
+            if probe_err and not is_online:
+                tier3_info["error"] = probe_err
+        except Exception as exc:
+            tier3_info["online"] = False
+            tier3_info["error"] = str(exc)[:150]
+
+    return {
+        "status": "ok",
+        "providers_configured": providers_map,
+        "search": {
+            "provider": settings.WEB_SEARCH_PROVIDER,
+            "auto_search_mode": settings.AUTO_SEARCH_MODE,
+            "serper_configured": bool(settings.SERPER_API_KEY),
+            "native_arxiv_enabled": settings.SEARCH_ENABLE_NATIVE_ARXIV,
+            "serper_quota": serper_quota.snapshot(),
+        },
+        "database": {
+            "connected": db_connected,
+            "pending_migrations": pending_migrations,
+        },
+        "sandbox": {
+            "status": sandbox_info.get("status"),
+            "docker_available": bool(sandbox_info.get("docker_available")),
+            "isolated_runner": bool(sandbox_info.get("isolated_runner", False)),
+        },
+        "mcp": {
+            "master_enabled": settings.MCP_ENABLED,
+            "servers_connected": len([s for s in mcp_servers if s.get("connected")]),
+            "servers_total": len(mcp_servers),
+        },
+        "tier3": tier3_info,
+        "auxiliary_model": (
+            settings.AUXILIARY_MODEL or settings.GEMINI_FALLBACK_MODEL or settings.GEMINI_DEFAULT_MODEL
+        ),
+    }

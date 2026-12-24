@@ -1,10 +1,10 @@
-# Zauq v4 deployment and migration
+# Zauq v4.5.0 deployment and migration
 
 Use a controlled staging environment before enabling tools for a community. The backend requires Python 3.11/3.12 and an internal API key; code execution additionally requires Docker Engine, pre-pulled images and the separate runner. Supabase is optional for basic chat but required for persistent profiles, memory, durable approvals and metrics.
 
 ## Database setup
 
-Back up the database before upgrading. For a **fresh Supabase installation**, run [backend/memory/schema.sql](backend/memory/schema.sql). It includes pgvector, application tables, RLS, memory functions and v4 additions. It is tested for repeat execution by the pgvector CI gate.
+Back up the database before upgrading. For a **fresh Supabase installation**, run [backend/memory/schema.sql](backend/memory/schema.sql). It includes pgvector, application tables, RLS, memory functions and v4 / v4.5.0 additions. It is tested for repeat execution by the pgvector CI gate.
 
 For an **existing v3 installation**, apply the SQL files in this order, using the SQL editor or a database migration tool:
 
@@ -14,6 +14,9 @@ For an **existing v3 installation**, apply the SQL files in this order, using th
 4. [004_v4_rollout.sql](backend/memory/migrations/004_v4_rollout.sql): nullable channel/server preferences.
 5. [005_v4_metrics.sql](backend/memory/migrations/005_v4_metrics.sql): complete telemetry and service-role-only aggregate.
 6. [006_v4_schema_repair.sql](backend/memory/migrations/006_v4_schema_repair.sql): repair early boolean auto modes and reconcile constraints.
+7. [007_v4_tier3_endpoints.sql](backend/memory/migrations/007_v4_tier3_endpoints.sql): nullable `endpoint_url` on `model_selection` and `default_endpoint_url` on `guild_configs` for dynamic per-channel/per-server Tier-3 worker URLs.
+
+Run `/admin health` (or `GET /api/admin/health`) after deployment to verify connected providers, Serper daily quota, Tier-3 reachability, sandbox/MCP state, and whether any Supabase migrations (`004`, `005`, `007`) are still pending.
 
 The sequence is additive and rerunnable. Legacy boolean `true` becomes `auto`; `false` becomes `off`. It preserves explicit `allow_code_exec` values. Use the numbered SQL files as the executable upgrade source. Upgrades assume the v3 base tables already exist. Older pre-v3 deployments need the corresponding base-schema upgrade first.
 
@@ -81,7 +84,9 @@ Do not run development reload mode under production supervision. If an API must 
 1. Verify ordinary chat, chosen model, files, memory and the fallback disclosure with both master flags off.
 2. Set `AGENT_ALLOWED_GUILD_IDS` and/or `AGENT_ALLOWED_CHANNEL_IDS` to your test IDs, then enable `AGENT_RUNTIME_ENABLED` and restart the backend. A nonempty list restricts access; both list checks must pass when both are configured.
 3. Use `/agent enable enabled:true scope:Channel` or `scope:Server`. Saved channel preference overrides server preference, but cannot bypass a master disable or operator allowlist. `/agent status` shows effective settings. Persistence requires Supabase.
-4. Test quick/deep search and explicit search disable. Verify unavailable-key behavior, snippet labels and bounded citations.
+4. Test quick/deep search, autonomous smart gating and explicit search disable. Verify unavailable-key behavior, daily quota/reserve (`GET /api/agent/status` reports `serper_quota`), hybrid `category:arxiv` lookups, snippet labels, dates and bounded citations.
+   - Key search/cost env knobs: `AUTO_SEARCH_MODE` (`smart` default; `strict`, `off` or `legacy`), `AUTO_SEARCH_CLASSIFIER_ENABLED`, `SERPER_DAILY_CALL_LIMIT` (`50`; `0` = unlimited), `SERPER_AUTO_RESERVE_PERCENT` (`20`), `SERPER_QUERY_NUM_RESULTS` (`10`), `WEB_FETCH_CACHE_TTL_SECONDS` (`900`), `JINA_API_KEY` (optional), `JINA_CIRCUIT_BREAKER_THRESHOLD` / `JINA_CIRCUIT_BREAKER_COOLDOWN_SECONDS`, `RESEARCH_PLANNER_ENABLED`, `AGENT_DEEP_FOLLOWUP_SEARCHES` / `AGENT_DEEP_FOLLOWUP_FETCHES`, and `SEARCH_ENABLE_NATIVE_ARXIV` (`true`).
+   - Key runtime/memory/tunnel env knobs: `KAGGLE_API_KEY` (optional bearer auth for Tier-3 worker tunnels), `TIER3_ALLOWED_HOSTS` (optional CSV host-suffix allowlist for dynamic tunnels), `AUXILIARY_MODEL` (cheap model for moderation/memory extraction; defaults to `GEMINI_FALLBACK_MODEL`), `LORE_MATCH_THRESHOLD` (`0.58`), `MEMORY_EXTRACTION_MIN_CHARS` (`25`), and `DISCORD_MAX_MENTIONS_PER_REPLY` (`3`).
 5. Enable execution permission on a test channel. Auto mode is separate: `off` permits manual `/run`, `auto` allows relevant lightweight testing, and `always` requests testing for runnable code tasks. Explicit permission `false` remains a denial after mode updates.
 6. Add one read-only MCP server, then enable `MCP_ENABLED` and its rollout allowlists. Supply guild scope and explicit allowed tools. Verify out-of-scope denial before considering write tools.
 7. Exercise approval, denial, expiry, changed scope and concurrent clicks. Claims are at-most-once attempts; a crash after claiming may leave an unknown external outcome. Check the external system before staging a replacement action.

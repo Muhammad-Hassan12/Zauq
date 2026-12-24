@@ -1,6 +1,7 @@
 import json
 import logging
 from typing import Dict, Any
+from backend.config import settings
 from backend.models.router import model_router
 
 logger = logging.getLogger("zauq.moderation")
@@ -24,11 +25,16 @@ class ContentFilter:
         if not message_text or len(message_text.strip()) < 3:
             return {"classification": "safe", "reason": "", "severity": "low"}
 
+        aux_model = (
+            getattr(settings, "AUXILIARY_MODEL", "")
+            or getattr(settings, "GEMINI_FALLBACK_MODEL", "")
+            or getattr(settings, "GEMINI_DEFAULT_MODEL", "gemini-2.5-flash")
+        ).strip()
         try:
             raw_output = await model_router.generate(
                 messages=[{"role": "user", "content": f"Message to analyze: \"{message_text[:1000]}\""}],
                 provider="gemini",
-                model_name="gemini-2.5-flash",
+                model_name=aux_model,
                 system_prompt=MODERATION_PROMPT,
                 temperature=0.0
             )

@@ -44,6 +44,11 @@ _WEB_SEARCH_SPEC = ToolSpec(
                 "minimum": 1,
                 "maximum": 10,
             },
+            "freshness": {
+                "type": "string",
+                "enum": ["none", "day", "week", "month", "year"],
+                "description": "Optional time-range filter for recent/live topics. Default: 'none'.",
+            },
         },
         "required": ["query"],
     },
@@ -61,8 +66,15 @@ async def _web_search_handler(args: dict) -> dict:
     category = args.get("category", "all")
     max_results = int(args.get("max_results", 5))
     max_results = max(1, min(max_results, 10))
+    freshness = args.get("freshness")
 
-    resp = await search_service.search(query, category=category, max_results=max_results)
+    resp = await search_service.search(
+        query,
+        category=category,
+        max_results=max_results,
+        freshness=freshness,
+        is_explicit=False,
+    )
 
     return {
         "query": resp.query,
@@ -70,6 +82,7 @@ async def _web_search_handler(args: dict) -> dict:
         "provider": resp.provider,
         "from_cache": resp.from_cache,
         "search_calls": resp.search_calls,
+        "quota_exhausted": resp.quota_exhausted,
         "error": resp.error,
         "results": [
             {
@@ -77,6 +90,8 @@ async def _web_search_handler(args: dict) -> dict:
                 "url": r.url,
                 "snippet": r.snippet,
                 "position": r.position,
+                "published_at": r.published_at,
+                "source": r.source,
             }
             for r in resp.results
         ],

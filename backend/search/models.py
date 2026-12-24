@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 class SearchResult:
     """
     Normalized search result.
-    All providers (Serper, future providers) produce this format.
+    All providers (Serper, arXiv, future providers) produce this format.
     """
     title: str
     url: str
@@ -14,11 +14,14 @@ class SearchResult:
     position: int = 0
     source: str = "serper"
     published_at: str | None = None
+    authors: list[str] = field(default_factory=list)
+    categories: list[str] = field(default_factory=list)
 
     def to_text(self, include_url: bool = True) -> str:
         """One-line text summary suitable for LLM context injection."""
         url_part = f" ({self.url})" if include_url else ""
-        return f"{self.title}{url_part}: {self.snippet}"
+        date_part = f" [{self.published_at}]" if self.published_at else ""
+        return f"{self.title}{date_part}{url_part}: {self.snippet}"
 
 
 @dataclass
@@ -33,6 +36,11 @@ class SearchResponse:
     from_cache: bool = False
     error: str | None = None
     search_calls: int = 1
+    answer_box: dict | None = None
+    knowledge_graph: dict | None = None
+    people_also_ask: list[str] = field(default_factory=list)
+    freshness: str | None = None
+    quota_exhausted: bool = False
 
     @property
     def urls(self) -> list[str]:
@@ -42,11 +50,22 @@ class SearchResponse:
         """
         Format results as a compact text block for LLM context injection.
         """
-        if not self.results:
+        if not self.results and not self.answer_box and not self.knowledge_graph:
             return ""
         lines = [f"### 🌐 Web Search Results for: {self.query}"]
+        if self.knowledge_graph:
+            kg_title = self.knowledge_graph.get("title") or ""
+            kg_desc = self.knowledge_graph.get("description") or ""
+            if kg_title or kg_desc:
+                lines.append(f"• **Knowledge Summary (snippet only):** {kg_title} — {kg_desc}".strip(" —"))
+        if self.answer_box:
+            ab_text = self.answer_box.get("snippet") or self.answer_box.get("answer") or ""
+            if ab_text:
+                lines.append(f"• **Direct Answer Box (snippet only):** {ab_text}")
         for r in self.results[:max_results]:
-            lines.append(f"• **{r.title}** ({r.url})\n  {r.snippet}")
+            date_part = f" [{r.published_at}]" if r.published_at else ""
+            authors_part = f" — {', '.join(r.authors[:4])}" if r.authors else ""
+            lines.append(f"• **{r.title}**{date_part}{authors_part} ({r.url})\n  {r.snippet}")
         return "\n".join(lines)
 
 
@@ -59,8 +78,10 @@ class FetchResult:
     success: bool
     content: str = ""
     error: str | None = None
-    method: str = "jina"     # "jina" | "direct" | "blocked"
+    method: str = "jina"     # "jina" | "direct" | "pdf" | "arxiv" | "blocked" | "cache"
     char_count: int = 0
+    content_type: str = ""
+    from_cache: bool = False
 
     def __post_init__(self) -> None:
         self.char_count = len(self.content)
@@ -74,6 +95,8 @@ class EvidenceItem:
     source_title: str
     excerpt: str
     fetched: bool = True
+    published_at: str | None = None
+    score: float = 0.0
 
 
 @dataclass
@@ -90,3 +113,9 @@ class ResearchResult:
     error: str | None = None
     search_calls: int = 0
     pages_fetched: int = 0
+    all_urls: list[str] = field(default_factory=list)
+    fetched_urls: list[str] = field(default_factory=list)
+    attempted_fetches: int = 0
+    freshness: str | None = None
+    quota_exhausted: bool = False
+    providers_used: list[str] = field(default_factory=list)

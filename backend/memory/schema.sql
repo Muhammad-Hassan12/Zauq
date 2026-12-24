@@ -1,4 +1,4 @@
--- Supabase Schema for Zauq v4.0 — fresh installs; existing installs use ordered migrations.
+-- Supabase Schema for Zauq v4.5.0 — fresh installs; existing installs use ordered migrations.
 
 -- Enable pgvector extension if not enabled
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -413,3 +413,7 @@ ALTER TABLE scheduled_reminders ADD COLUMN IF NOT EXISTS delivering BOOLEAN NOT 
 ALTER TABLE guild_configs      ADD COLUMN IF NOT EXISTS updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE channel_profiles   ADD COLUMN IF NOT EXISTS created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE model_selection     ADD COLUMN IF NOT EXISTS created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+-- Included migration: 007_v4_tier3_endpoints.sql
+ALTER TABLE model_selection ADD COLUMN IF NOT EXISTS endpoint_url TEXT;
+ALTER TABLE guild_configs   ADD COLUMN IF NOT EXISTS default_endpoint_url TEXT;

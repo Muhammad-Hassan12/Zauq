@@ -297,7 +297,7 @@ def validate_provider_tier(provider_id: str, tier: int) -> bool:
     return clean_id in allowed
 
 
-def validate_provider_credentials(provider_id: str) -> Tuple[bool, Optional[str]]:
+def validate_provider_credentials(provider_id: str, endpoint_url: Optional[str] = None) -> Tuple[bool, Optional[str]]:
     """Validates that credentials required for this provider are configured in settings."""
     clean_id = normalize_provider_id(provider_id)
     if clean_id not in PROVIDERS:
@@ -326,7 +326,7 @@ def validate_provider_credentials(provider_id: str) -> Tuple[bool, Optional[str]
         if not getattr(settings, "OLLAMA_BASE_URL", ""):
             return False, "Ollama Base URL (OLLAMA_BASE_URL) is not configured."
     elif clean_id == "kaggle":
-        if not getattr(settings, "KAGGLE_TUNNEL_URL", ""):
-            return False, "Kaggle Tunnel URL (KAGGLE_TUNNEL_URL) is not configured."
+        if not ((endpoint_url or "").strip() or getattr(settings, "KAGGLE_TUNNEL_URL", "")):
+            return False, "No Tier-3 tunnel URL configured. Provide tunnel_url or use /model tunnel url:https://..."
 
     return True, None

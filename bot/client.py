@@ -1,5 +1,6 @@
 import io
 import os
+import re
 import zipfile
 import asyncio
 import logging
@@ -24,7 +25,153 @@ intents.messages = True
 intents.message_content = True
 intents.guilds = True
 
-bot = commands.Bot(command_prefix="!", intents=intents)
+CORE_COGS = [
+    "bot.commands.model_slash",
+    "bot.commands.remember_slash",
+    "bot.commands.exec_slash",
+    "bot.commands.github_slash",
+    "bot.commands.voice_slash",
+    "bot.commands.meme_slash",
+    "bot.commands.trivia_slash",
+    "bot.commands.stats_slash",
+    "bot.commands.privacy_slash",
+    "bot.commands.image_slash",
+    "bot.commands.summarize_slash",
+    "bot.commands.remind_slash",
+    "bot.commands.export_slash",
+    "bot.commands.xp_slash",
+    "bot.commands.moderation_slash",
+    "bot.commands.admin_slash",
+    "bot.commands.search_slash",
+    "bot.commands.file_slash",
+    "bot.commands.info_slash",
+    "bot.commands.thinking_slash",
+    "bot.commands.mcp_slash",
+    "bot.commands.agent_slash",
+    "bot.commands.persona_slash",
+]
+
+_CHAT_TUNNEL_RE = re.compile(
+    r"\b(?:set|connect|update)\s+(?:tier\s*3\s+)?tunnel\s+(https?://\S+)(?:\s+(?:for\s+)?(server|channel|guild))?",
+    re.IGNORECASE,
+)
+
+
+def is_thread_eligible(
+    channel: object,
+    bot_user_id: int | None,
+    *,
+    is_mentioned: bool,
+    is_reply_to_bot: bool,
+) -> bool:
+    """Only respond inside threads when mentioned, replied to, or Zauq owns the thread."""
+    if is_mentioned or is_reply_to_bot:
+        return True
+    if not isinstance(channel, discord.Thread):
+        # Support lightweight duck-typed mocks in unit tests
+        owner_id = getattr(channel, "owner_id", None)
+        name = getattr(channel, "name", "") or ""
+    else:
+        owner_id = channel.owner_id
+        name = channel.name or ""
+    if bot_user_id is not None and owner_id == bot_user_id:
+        return True
+    return name.startswith("Zauq Chat")
+
+
+def parse_chat_tunnel_command(text: str) -> tuple[str, str] | None:
+    """Parse an in-chat shortcut like 'set tunnel https://xxx.trycloudflare.com for server'."""
+    if not text:
+        return None
+    m = _CHAT_TUNNEL_RE.search(text.strip())
+    if not m:
+        return None
+    url = m.group(1).rstrip(".,;)>'\"")
+    raw_scope = (m.group(2) or "channel").lower()
+    scope = "server" if raw_scope in ("server", "guild") else "channel"
+    return url, scope
+
+
+def replace_discord_mentions_for_llm(text: str, user_map: dict[str, tuple[str, str]]) -> str:
+    """Expand raw <@user_id> tags into '@username (DisplayName)' for readable LLM input."""
+    if not text or "<@" not in text:
+        return text
+
+    def _sub(match: re.Match[str]) -> str:
+        uid = match.group(1)
+        info = user_map.get(uid)
+        if not info:
+            return match.group(0)
+        uname, dname = info
+        if dname and dname != uname:
+            return f"@{uname} ({dname})"
+        return f"@{uname}"
+
+    return re.sub(r"<@!?(\d+)>", _sub, text)
+
+
+async def _check_message_admin_auth(message: discord.Message) -> bool:
+    """Mirror bot.auth.check_admin_authorization rules for standard chat messages."""
+    if not message.guild:
+        return True
+    member = message.author
+    if not isinstance(member, discord.Member):
+        return False
+    if member.id == message.guild.owner_id or member.guild_permissions.administrator:
+        return True
+    if member.guild_permissions.manage_guild or member.guild_permissions.manage_channels:
+        return True
+    try:
+        async with api_client(timeout=3.0) as client:
+            res = await client.get(f"{BACKEND_URL}/api/admin/config", params={"guild_id": str(message.guild.id)})
+            if res.status_code == 200:
+                admin_role_id = res.json().get("admin_role_id")
+                if admin_role_id and str(admin_role_id) in {str(r.id) for r in member.roles}:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+async def _award_xp_bg(user_id: str, guild_id: str, display_name: str) -> None:
+    """Non-blocking XP award using properly URL-encoded query parameters."""
+    try:
+        async with api_client(timeout=5.0) as client:
+            await client.post(
+                f"{BACKEND_URL}/api/xp/award",
+                params={
+                    "user_id": user_id,
+                    "guild_id": guild_id,
+                    "display_name": display_name[:64],
+                    "xp": 1,
+                    "stat_type": "message",
+                },
+            )
+    except Exception:
+        pass
+
+
+class ZauqBot(commands.Bot):
+    """Custom Bot subclass ensuring cogs & background workers load strictly once."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._commands_synced = False
+        self._reminder_task: asyncio.Task | None = None
+
+    async def setup_hook(self) -> None:
+        for cog in CORE_COGS:
+            try:
+                await self.load_extension(cog)
+                logger.info(f"Loaded extension: {cog}")
+            except Exception as cog_err:
+                logger.warning(f"Could not load extension {cog}: {cog_err}")
+
+        await load_plugins(self)
+        self._reminder_task = asyncio.create_task(reminder_polling_loop())
+
+
+bot = ZauqBot(command_prefix="!", intents=intents)
 
 AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".webm", ".oga"}
 
@@ -155,8 +302,14 @@ async def mode_reset_command(interaction: discord.Interaction):
 
 @bot.command(name="sync")
 async def sync_slash_commands(ctx):
-    """Instant slash command sync to current Discord server."""
-    status_msg = await ctx.send("🔄 *Syncing 23 slash commands with Discord Gateway...*")
+    """Owner/Admin-only slash command sync to current Discord server."""
+    is_owner = await bot.is_owner(ctx.author)
+    is_admin = bool(ctx.guild and getattr(getattr(ctx.author, "guild_permissions", None), "administrator", False))
+    if not (is_owner or is_admin):
+        await ctx.send("🔒 Only the bot owner or a server administrator can run `!sync`.")
+        return
+
+    status_msg = await ctx.send("🔄 *Syncing slash commands with Discord Gateway...*")
     try:
         bot.tree.copy_global_to(guild=ctx.guild)
         guild_synced = await bot.tree.sync(guild=ctx.guild)
@@ -164,52 +317,20 @@ async def sync_slash_commands(ctx):
         await status_msg.edit(
             content=f"✅ **Slash Commands Synced Instantly!**\n"
                     f"• Synced **{len(guild_synced)}** commands directly to **{ctx.guild.name}**\n"
-                    f"• Synced **{len(global_synced)}** global commands\n"
-                    f"*Commands `/search`, `/file generate`, and `/create_file` are now live in your menu!*"
+                    f"• Synced **{len(global_synced)}** global commands"
         )
     except Exception as e:
         await status_msg.edit(content=f"❌ Slash sync failed: {str(e)}")
 
+
 @bot.event
 async def on_ready():
     logger.info(f"🤖 Zauq Discord Bot online as {bot.user} (ID: {bot.user.id})")
+    if bot._commands_synced:
+        logger.debug("Gateway reconnected; skipping duplicate slash command sync.")
+        return
     try:
-        # Load core slash command cogs
-        cogs = [
-            "bot.commands.model_slash",
-            "bot.commands.remember_slash",
-            "bot.commands.exec_slash",
-            "bot.commands.github_slash",
-            "bot.commands.voice_slash",
-            "bot.commands.meme_slash",
-            "bot.commands.trivia_slash",
-            "bot.commands.stats_slash",
-            "bot.commands.privacy_slash",
-            "bot.commands.image_slash",
-            "bot.commands.summarize_slash",
-            "bot.commands.remind_slash",
-            "bot.commands.export_slash",
-            "bot.commands.xp_slash",
-            "bot.commands.moderation_slash",
-            "bot.commands.admin_slash",
-            "bot.commands.search_slash",
-            "bot.commands.file_slash",
-            "bot.commands.info_slash",
-            "bot.commands.thinking_slash",
-            "bot.commands.mcp_slash",
-            "bot.commands.agent_slash"
-        ]
-        for cog in cogs:
-            try:
-                await bot.load_extension(cog)
-                logger.info(f"Loaded extension: {cog}")
-            except Exception as cog_err:
-                logger.warning(f"Could not load extension {cog}: {cog_err}")
-
-        # Load community plugins if any present
-        await load_plugins(bot)
-
-        # Global sync
+        # Global sync (runs once per process startup; cogs loaded in setup_hook)
         synced = await bot.tree.sync()
         logger.info(f"✅ Synced {len(synced)} global slash commands with Discord Gateway.")
 
@@ -222,11 +343,9 @@ async def on_ready():
             except Exception as g_err:
                 logger.warning(f"Guild sync skipped for {g.id}: {g_err}")
 
-        # Start reminder polling worker
-        bot._reminder_task = asyncio.create_task(reminder_polling_loop())
-
+        bot._commands_synced = True
     except Exception as e:
-        logger.error(f"Failed during bot startup: {e}")
+        logger.error(f"Failed during bot startup sync: {e}")
 
 @bot.event
 async def on_message(message: discord.Message):
@@ -236,17 +355,11 @@ async def on_message(message: discord.Message):
     # Allow prefix commands like !sync to execute
     await bot.process_commands(message)
 
-    # 1. Award XP for message participation
-    try:
-        guild_id = str(message.guild.id) if message.guild else "dm"
-        async with api_client(timeout=5.0) as client:
-            await client.post(
-                f"{BACKEND_URL}/api/xp/award?user_id={message.author.id}&guild_id={guild_id}&display_name={message.author.display_name}&xp=1&stat_type=message"
-            )
-    except Exception:
-        pass
+    # 1. Non-blocking, URL-safe XP award for message participation
+    guild_id = str(message.guild.id) if message.guild else "dm"
+    asyncio.create_task(_award_xp_bg(str(message.author.id), guild_id, message.author.display_name))
 
-    # 2. Check if message warrants bot response (Mention, DM, Thread, or Direct Reply to Bot)
+    # 2. Check if message warrants bot response (Mention, DM, Eligible Thread, or Direct Reply to Bot)
     is_mentioned = bot.user in message.mentions
     is_dm = isinstance(message.channel, discord.DMChannel)
     is_thread = isinstance(message.channel, discord.Thread)
@@ -263,7 +376,13 @@ async def on_message(message: discord.Message):
             except Exception:
                 pass
 
-    if not (is_mentioned or is_dm or is_thread or is_reply_to_bot):
+    thread_ok = is_thread and is_thread_eligible(
+        message.channel,
+        bot.user.id if bot.user else None,
+        is_mentioned=is_mentioned,
+        is_reply_to_bot=is_reply_to_bot,
+    )
+    if not (is_mentioned or is_dm or thread_ok or is_reply_to_bot):
         return
 
     # If it was a prefix command like !sync, don't trigger AI response
@@ -274,6 +393,52 @@ async def on_message(message: discord.Message):
     content = message.content
     if bot.user:
         content = content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
+
+    # In-chat admin shortcut: "@Zauq set tunnel https://xxx.trycloudflare.com [for server]"
+    tunnel_cmd = parse_chat_tunnel_command(content)
+    if tunnel_cmd and (is_mentioned or is_dm):
+        tunnel_url, tunnel_scope = tunnel_cmd
+        if not await _check_message_admin_auth(message):
+            await message.reply(embed=make_denied_embed(), mention_author=False)
+            return
+        try:
+            async with api_client(timeout=15.0) as client:
+                t_res = await client.post(
+                    f"{BACKEND_URL}/api/model/tunnel",
+                    json={
+                        "channel_id": str(message.channel.id),
+                        "guild_id": str(message.guild.id) if message.guild else "dm",
+                        "scope": tunnel_scope,
+                        "endpoint_url": tunnel_url,
+                        "activate": True,
+                        "updated_by": message.author.display_name,
+                    },
+                )
+            if t_res.status_code != 200:
+                try:
+                    detail = t_res.json().get("detail", t_res.text)
+                except Exception:
+                    detail = t_res.text
+                await message.reply(f"⚠️ Could not connect tunnel: {detail}", mention_author=False)
+                return
+            t_data = t_res.json()
+            embed = discord.Embed(
+                title="🔗 Tier-3 Tunnel Connected",
+                description=f"Verified and saved **`{t_data.get('endpoint_host', '?')}`** for **{t_data.get('scope', tunnel_scope)}** scope.",
+                color=discord.Color.green() if t_data.get("persisted", True) else discord.Color.orange(),
+            )
+            embed.add_field(name="Model", value=f"`{t_data.get('model_name', 'default')}`", inline=True)
+            embed.add_field(name="Latency", value=f"`{t_data.get('latency_ms', 0)} ms`", inline=True)
+            if not t_data.get("persisted", True):
+                embed.add_field(
+                    name="⚠️ Persistence Notice",
+                    value="Active in memory only — apply migration `007_v4_tier3_endpoints.sql` in Supabase so it survives restarts.",
+                    inline=False,
+                )
+            await message.reply(embed=embed, mention_author=False)
+        except Exception as t_err:
+            await message.reply(f"❌ Failed to configure tunnel: {t_err}", mention_author=False)
+        return
 
     # Process attachments (Images, Audio/Voice Notes, Documents)
     attachments_payload = []
@@ -419,19 +584,55 @@ async def on_message(message: discord.Message):
         except Exception:
             initial_msg = await target_channel.send("💭 *Thinking...*")
 
-    # Fetch history context (last 8 messages)
+    # Track known participants (current speaker, replied-to author, mentioned users, recent history)
+    participants_by_id: dict[str, dict[str, str | None]] = {}
+    user_label_map: dict[str, tuple[str, str]] = {}
+
+    def _register_user(u: object) -> None:
+        if not u or getattr(u, "bot", False):
+            return
+        uid = str(getattr(u, "id", "") or "")
+        if not uid.isdigit() or uid in participants_by_id:
+            return
+        uname = str(getattr(u, "name", "") or uid)
+        dname = str(getattr(u, "display_name", None) or uname)
+        gname = getattr(u, "global_name", None)
+        participants_by_id[uid] = {
+            "user_id": uid,
+            "username": uname,
+            "display_name": dname,
+            "global_name": str(gname) if gname else None,
+        }
+        user_label_map[uid] = (uname, dname)
+
+    _register_user(message.author)
+    for mentioned_u in getattr(message, "mentions", []) or []:
+        _register_user(mentioned_u)
+    if message.reference and isinstance(getattr(message.reference, "resolved", None), discord.Message):
+        _register_user(message.reference.resolved.author)
+
+    # Fetch history context (last 8 messages) with speaker attribution
     history_messages = []
     total_history_len = 0
+    is_guild_chat = bool(message.guild)
     try:
         async for past_msg in target_channel.history(limit=8, oldest_first=False):
             if past_msg.id == initial_msg.id or past_msg.id == message.id:
                 continue
             role = "assistant" if past_msg.author == bot.user else "user"
-            msg_text = past_msg.content.replace(f"<@{bot.user.id}>", "").strip()
+            if role == "user":
+                _register_user(past_msg.author)
+            msg_text = past_msg.content.replace(f"<@{bot.user.id}>", "").replace(f"<@!{bot.user.id}>", "").strip()
             if msg_text and not msg_text.startswith("💭 *Thinking...*"):
+                msg_text = replace_discord_mentions_for_llm(msg_text, user_label_map)
                 if role == "assistant":
                     msg_text = compress_assistant_history(msg_text)
-                
+                elif is_guild_chat and not getattr(past_msg.author, "bot", False):
+                    p_uname = getattr(past_msg.author, "name", "")
+                    p_dname = getattr(past_msg.author, "display_name", p_uname)
+                    prefix = f"[{p_uname} / {p_dname}]: " if (p_dname and p_dname != p_uname) else f"[{p_uname}]: "
+                    msg_text = prefix + msg_text
+
                 if total_history_len + len(msg_text) > 10000:
                     break
                 total_history_len += len(msg_text)
@@ -441,7 +642,8 @@ async def on_message(message: discord.Message):
     except Exception as e:
         logger.warning(f"History fetch failed: {e}")
 
-    history_messages.append({"role": "user", "content": content[:10000]})
+    resolved_content = replace_discord_mentions_for_llm(content, user_label_map)
+    history_messages.append({"role": "user", "content": resolved_content[:10000]})
 
     # Send request to FastAPI backend
     is_deep_research = should_deep_search(content)
@@ -450,6 +652,8 @@ async def on_message(message: discord.Message):
         "guild_id": str(message.guild.id) if message.guild else None,
         "user_id": str(message.author.id),
         "user_name": message.author.name,
+        "user_display_name": message.author.display_name,
+        "participants": list(participants_by_id.values())[:20],
         "messages": history_messages,
         "attachments": attachments_payload,
         "deep_search": is_deep_research,
@@ -536,13 +740,35 @@ async def on_message(message: discord.Message):
                     full_response = (full_response or "") + f"\n\n🛠️ *Tools used: {tool_chain}*"
 
             chunks = split_message_chunks(full_response, max_length=1900)
+            allowed_ids = [
+                discord.Object(id=int(uid))
+                for uid in (res_data.get("allowed_mention_user_ids") or [])
+                if str(uid).isdigit()
+            ]
+            safe_mentions = discord.AllowedMentions(
+                everyone=False,
+                roles=False,
+                users=allowed_ids if allowed_ids else False,
+                replied_user=False,
+            )
 
-            # Edit initial message with first chunk
-            await initial_msg.edit(content=chunks[0])
+            # Discord does NOT deliver mention push notifications on message edits;
+            # replace the placeholder with a fresh reply when intentionally pinging a user.
+            if allowed_ids:
+                try:
+                    await initial_msg.delete()
+                except Exception:
+                    pass
+                try:
+                    await message.reply(content=chunks[0], mention_author=False, allowed_mentions=safe_mentions)
+                except Exception:
+                    await target_channel.send(content=chunks[0], allowed_mentions=safe_mentions)
+            else:
+                await initial_msg.edit(content=chunks[0], allowed_mentions=safe_mentions)
 
             # Send remaining text chunks
             for follow_up_chunk in chunks[1:]:
-                await target_channel.send(content=follow_up_chunk)
+                await target_channel.send(content=follow_up_chunk, allowed_mentions=safe_mentions)
 
             # Attach generated files / zip bundle / audio reply
             if discord_files:

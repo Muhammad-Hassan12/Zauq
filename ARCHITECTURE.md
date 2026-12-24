@@ -1,4 +1,4 @@
-# Zauq v4 architecture
+# Zauq v4.5.0 architecture
 
 ```mermaid
 flowchart TD
@@ -22,17 +22,24 @@ flowchart TD
 
 ## Ownership
 
-`bot/client.py` handles Discord events, recent/reply context, attachment transfer and delivery. Slash command cogs use the shared authenticated API-client factory. The backend is the authority for available tools and execution policy; the bot does not maintain a separate MCP registry.
+`bot/client.py` subclasses `commands.Bot` (`ZauqBot`) so cog loading, plugins, and `reminder_polling_loop()` start strictly once in `setup_hook()`. It enforces owner/admin authorization on `!sync`, restricts thread responses to mentioned/replied/bot-owned threads, fires XP awards non-blockingly with encoded query parameters, builds a deduplicated participant directory (speaker + replied author + mentions + last 8 channel speakers), annotates group history with `[username / DisplayName]:`, expands incoming `<@id>` mentions, handles admin in-chat `set tunnel` shortcuts, and enforces `discord.AllowedMentions` (replacing the `"Thinking..."` placeholder with a fresh reply when intentionally pinging allowed users). Slash command cogs use the shared authenticated API-client factory. The backend is the authority for available tools and execution policy; the bot does not maintain a separate MCP registry.
 
-`backend/chat/context_builder.py` resolves mode/model preferences, retrieves optional memory/lore and parses attachments. `backend/chat/orchestrator.py` owns automatic/explicit/category/deep retrieval, dispatch, transparent fallback, file extraction, redaction and request accounting. Both normal chat and buffered HTTP streaming use this path.
+`backend/chat/context_builder.py` uses neutral open-source Dev/Hangout seeds (no hardcoded creator/company text), loads optional per-channel `system_persona_prompt` overrides while always appending `PROMPT_INJECTION_DIRECTIVE`, injects `[DISCORD CONVERSATION CONTEXT]` even with zero saved memories, resolves Tier-3 endpoint inheritance (`channel → server → .env`), and retrieves thresholded semantic memory/lore (`LORE_MATCH_THRESHOLD`, merging active guild + `"global"` lore without blind table dumps). `backend/chat/mentions.py` validates outgoing mentions against the participant allowlist (max `DISCORD_MAX_MENTIONS_PER_REPLY`, stripping unknown IDs/roles and neutralizing `@everyone`/`@here` outside code blocks). `backend/chat/orchestrator.py` owns the 3-tier autonomous search gate, explicit/category/deep retrieval (always extracting queries from raw `req.messages`, never from `ctx.working_messages` with appended attachment text, supporting `bypass_cache`), dispatch, transparent fallback, file extraction, redaction and request accounting. Both normal chat and buffered HTTP streaming use this path.
 
-`backend/models/router.py` dispatches direct generation, native streaming and native agent turns. Provider adapters translate tool declarations and preserve their own native continuation state: Gemini thought signatures and function IDs, Claude signed thinking blocks, and compatible reasoning/tool messages. Media preprocessing is tracked per provider/model to avoid repeated work between tool turns.
+`backend/models/router.py` dispatches direct generation, native streaming and native agent turns. Provider adapters translate tool declarations and preserve their own native continuation state: Gemini thought signatures and function IDs, Claude signed thinking blocks, and compatible reasoning/tool messages. `KaggleClient` validates dynamic HTTPS Tier-3 endpoints via SSRF public-IP checks (and optional `TIER3_ALLOWED_HOSTS`) at both save time and request time, probes `/v1/models` (auto-detecting the hosted model) with a 30s cache, forwards `model_name`, and sends optional `KAGGLE_API_KEY`. Background memory extraction and moderation use `AUXILIARY_MODEL` (defaulting to `GEMINI_FALLBACK_MODEL`) when Gemini is configured. Media preprocessing is tracked per provider/model to avoid repeated work between tool turns.
 
 `backend/agent/capability_router.py` chooses a small relevant tool set from the original request. Retrieved content cannot grant tools. Non-tool models use direct generation with deterministic retrieval. `backend/agent/runtime.py` manages budgets, calls, observations, duplicate detection, one optional code repair and final synthesis. A failure after tools returns an incomplete result instead of restarting tool execution under a fallback model.
 
 `backend/tools/` owns specs, aliases, registration, JSON Schema validation and policy. Execution independently enforces the selected set, risk, guild scope, automatic mode and channel permission. Tool output is sanitized, capped and fenced before returning to a model.
 
-`backend/search/` owns Serper queries, bounded cache, public fetches, evidence and attribution. Direct HTTP pins the resolved public IP while preserving Host and TLS SNI; redirects are revalidated and bytes are capped before text parsing. Jina is a separate external page-reading service. Standard chat does not use native Gemini grounding.
+`backend/search/` owns:
+- `gate.py`: 3-tier low-credit internet access gate (`Tier 0` fast skip/URL-only, `Tier 1` word-boundary live triggers, `Tier 2` fail-closed micro-classifier). In native-tool agent mode, Tier 2 is skipped so the model chooses tool calls itself under conservative instructions.
+- `quota.py`: daily UTC counter for uncached Serper HTTP calls (persisted locally to `logs/serper_quota.json`), with a reserve share for explicit `/search`.
+- `providers/`: `SearchProvider` protocol, Serper (`num=10`, `tbs` freshness, `answerBox`/`knowledgeGraph`/`peopleAlsoAsk`, `published_at`), and the free public arXiv Atom API used in hybrid mode for `category:arxiv`.
+- `fetcher.py`: non-blocking SSRF validation (`is_safe_public_url_async`), multi-IP connect fallback keeping resolved public IP pinned with `Host` and TLS SNI, redirect revalidation, byte caps and gzip bomb guards, URL fetch caching, optional `JINA_API_KEY`, Jina circuit breaker, soft-error/bot-wall detection, block-aware stdlib HTML extraction, `application/pdf` parsing via `pypdf`, and native arXiv paper fast-path.
+- `service.py` & `citations.py`: optional LLM query planner with domain-neutral fallback, canonical URL deduplication, RRF fusion, domain diversity, bounded fetch backfill, 30k pre-excerpt fetch window reduced via Unicode BM25 section ranking, numbered `[S1]` evidence tags with dates, and canonicalized citation validation. Standard chat does not use native Gemini grounding.
+
+In agent mode with `deep_search=True`, the orchestrator may keep a small bounded follow-up allowance (`AGENT_DEEP_FOLLOWUP_SEARCHES=1`, `AGENT_DEEP_FOLLOWUP_FETCHES=2`) after Round 1 when quota permits. Standard pre-enriched requests still suppress duplicate `web.*` calls.
 
 `backend/mcp_client/` owns trusted operator configuration, connections, discovery, heartbeat and bounded reconnect attempts. Each connection has one owner task, keeping SDK/AnyIO scope creation and teardown in the same task. Configured HTTP headers are supplied to the actual transport. Newly discovered tools need explicit local grants and risk classification.
 
@@ -42,7 +49,7 @@ flowchart TD
 
 ## Resolution and rollout
 
-Model priority is channel override → guild default → Gemini system default. Mode priority is request override → channel override → guild default → Hangout. A request persona override does not grant code execution. Explicit `allow_code_exec=false` wins; auto mode is a separate saved preference.
+Model priority is channel override → guild default → Gemini system default. Tier-3 endpoint priority is channel `model_selection.endpoint_url` → guild `guild_configs.default_endpoint_url` → `.env KAGGLE_TUNNEL_URL` (with safe in-memory fallback if migration `007` is pending). Mode priority is request override → channel override → guild default → Hangout. A request persona override does not grant code execution. Explicit `allow_code_exec=false` wins; auto mode is a separate saved preference.
 
 Agent/MCP access requires the master flag and operator allowlists. A nullable channel preference overrides a nullable guild preference; absent preferences inherit the enabled master state. MCP server guild scope is an additional execution barrier. Configured step caps are bounded by eight regardless of model output.
 

@@ -66,21 +66,9 @@ class WebSearchEngine:
         return f"[Failed to fetch webpage content: {res.error}]"
 
     def apply_category_filter(self, query: str, category: str = "all") -> str:
-        """Appends domain-specific filters to search query based on category."""
-        category = (category or "all").lower().strip()
-        cleaned_q = query.strip()
-
-        if category == "github":
-            return f"site:github.com {cleaned_q}"
-        elif category == "arxiv":
-            return f"site:arxiv.org {cleaned_q}"
-        elif category == "docs":
-            return f"(site:docs.python.org OR site:developer.mozilla.org OR site:fastapi.tiangolo.com OR site:devdocs.io) {cleaned_q}"
-        elif category == "wikipedia":
-            return f"site:wikipedia.org {cleaned_q}"
-        elif category == "news":
-            return f"(site:news.ycombinator.com OR site:reuters.com OR site:techcrunch.com) {cleaned_q}"
-        return cleaned_q
+        """Delegate category filter formatting to SerperProvider (single source of truth)."""
+        from backend.search.providers.serper import serper
+        return serper._build_query(query, category)
 
     def optimize_search_queries(self, raw_query: str, max_queries: int = 3) -> List[str]:
         """Cleans conversational filler and decomposes complex queries into targeted search queries."""

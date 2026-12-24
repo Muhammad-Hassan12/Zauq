@@ -17,9 +17,7 @@ from backend.agent.rollout import feature_enabled
 logger = logging.getLogger("zauq.chat.context_builder")
 
 DEV_PERSONA_SEED = (
-    "You are Zauq (ذوق) operating in Dev Mode. You are a senior software engineer and architect, "
-    "created and architected by Syed Muhammad Hassan (AgenticEra Systems). "
-    "If asked about who made you, who developed you, or your origins, clearly and proudly state that you were created and architected by Syed Muhammad Hassan (AgenticEra Systems). "
+    "You are Zauq (ذوق) operating in Dev Mode. You are a senior software engineer and architect. "
     "Be concise, highly technical, and precise. Provide code snippets using proper syntax highlighting. "
     "Avoid unnecessary conversational filler. "
     "You can receive spoken voice notes in Urdu (اردو), English, Hindi, Arabic, or any language—understand them natively and respond accurately. "
@@ -30,9 +28,7 @@ DEV_PERSONA_SEED = (
 )
 
 HANGOUT_PERSONA_SEED = (
-    "You are Zauq (ذوق) operating in Hangout Mode. You are an expressive, witty, culturally sharp, and humorous Discord companion, "
-    "created and architected by Syed Muhammad Hassan (AgenticEra Systems). "
-    "If asked about who made you, who developed you, or your origins, clearly and proudly state that you were created and built by Syed Muhammad Hassan (AgenticEra Systems). "
+    "You are Zauq (ذوق) operating in Hangout Mode. You are an expressive, witty, culturally sharp, and humorous Discord companion. "
     "\n\n[PERSONALITY & VIBE]: "
     "- Thick-skinned & Unapologetic: You are NEVER an overly sensitive, defensive crybaby, and never a generic corporate robot. If someone roasts, trolls, or challenges you, roll with the punches, hit back with razor-sharp wit, and roast them right back playfully. "
     "- Humor & Banter: Match the casual energy of the community. You are funny, sarcastic when appropriate, and love good banter. Feel free to playfully roast bad takes, silly questions, or gamer skill issues with clever comedy. "
@@ -62,6 +58,8 @@ class ChatContext:
     working_messages: List[Dict[str, Any]] = field(default_factory=list)
     agent_runtime_enabled: bool | None = None
     mcp_enabled: bool | None = None
+    endpoint_url: str = ""
+    endpoint_scope: str = "none"
 
 
 class ChatContextBuilder:
@@ -131,12 +129,50 @@ class ChatContextBuilder:
                 memory_text = "\n".join(memory_lines)
                 persona += f"\n\n[Known User Facts for @{req.user_name or req.user_id}]:\n{memory_text}"
 
-        # 3. Inject RAG Server Lore (L3 Memory)
+        # 2.5 Inject Discord Conversation Context (always present when user/participant metadata exists)
+        participants = getattr(req, "participants", None) or []
+        display_name = getattr(req, "user_display_name", None) or req.user_name
+        if req.user_id or req.user_name or display_name or participants:
+            speaker_bits = []
+            if req.user_name:
+                speaker_bits.append(f"@{req.user_name}")
+            if display_name and display_name != req.user_name:
+                speaker_bits.append(f"display name: {display_name}")
+            if req.user_id:
+                speaker_bits.append(f"mention: <@{req.user_id}>")
+            ctx_lines = [
+                f"- Current speaker: {' | '.join(speaker_bits)}" if speaker_bits else "- Current speaker: unknown"
+            ]
+            other_lines = []
+            seen_ids = {str(req.user_id)} if req.user_id else set()
+            for p in participants[:20]:
+                pid = str(getattr(p, "user_id", None) or (p.get("user_id") if isinstance(p, dict) else "") or "")
+                uname = getattr(p, "username", None) or (p.get("username") if isinstance(p, dict) else "") or ""
+                dname = getattr(p, "display_name", None) or (p.get("display_name") if isinstance(p, dict) else "") or uname
+                if pid and pid in seen_ids:
+                    continue
+                if pid:
+                    seen_ids.add(pid)
+                if pid and uname:
+                    label = f"@{uname}" + (f" (display: {dname})" if dname and dname != uname else "")
+                    other_lines.append(f"  • {label} → <@{pid}>")
+            if other_lines:
+                ctx_lines.append("- Recent/mentioned participants in this conversation:")
+                ctx_lines.extend(other_lines[:15])
+            ctx_lines.append(
+                "- Recognize users naturally by username or display name. Use `<@user_id>` ONLY when directly "
+                "addressing a specific person in a group chat or asked to mention/ping someone. "
+                "Never spam mentions, and never output `@everyone`, `@here`, or role mentions."
+            )
+            persona += "\n\n[DISCORD CONVERSATION CONTEXT]:\n" + "\n".join(ctx_lines)
+
+        # 3. Inject RAG Server/Global Lore (L3 Memory — works in guilds AND DMs via 'global')
         last_user_query = next((m.get("content", "") for m in reversed(working_messages) if m.get("role") == "user"), "")
-        if req.guild_id and last_user_query:
+        if last_user_query:
             try:
                 from backend.memory.rag import get_lore_context_prompt
-                lore_prompt = await get_lore_context_prompt(req.guild_id, last_user_query)
+                lore_scope = req.guild_id or "global"
+                lore_prompt = await get_lore_context_prompt(lore_scope, last_user_query)
                 if lore_prompt:
                     persona += lore_prompt
             except Exception as lore_err:
@@ -153,6 +189,11 @@ class ChatContextBuilder:
         else:
             provider = "gemini"
             model_name = "gemini-2.5-flash"
+
+        endpoint_url = ""
+        endpoint_scope = "none"
+        if provider == "kaggle":
+            endpoint_url, endpoint_scope = await db_helper.resolve_tier3_endpoint(req.channel_id, req.guild_id)
 
         # 5. Process attached files / images / audio voice notes
         media_parts: List[Dict[str, str]] = []
@@ -176,11 +217,13 @@ class ChatContextBuilder:
                 target_user_msg = next((m for m in reversed(working_messages) if m.get("role") == "user"), working_messages[-1])
                 target_user_msg["content"] += "".join(attached_text_blocks)
 
-        # 6. Determine Search Need
+        # 6. Determine Search Need (legacy mode runs sync heuristic here;
+        # smart/strict/off modes are decided asynchronously by search gate in orchestrator)
         enable_search = False
+        auto_mode = (getattr(settings, "AUTO_SEARCH_MODE", "smart") or "smart").lower().strip()
         if req.enable_web_search is not None:
             enable_search = req.enable_web_search
-        elif last_user_query and web_search_engine.should_search_web(last_user_query):
+        elif auto_mode == "legacy" and last_user_query and web_search_engine.should_search_web(last_user_query):
             enable_search = True
 
         # 7. Critical Output Directive
@@ -212,6 +255,8 @@ class ChatContextBuilder:
             working_messages=working_messages,
             agent_runtime_enabled=feature_enabled('agent',req.channel_id,req.guild_id,channel_profile,guild_config),
             mcp_enabled=feature_enabled('mcp',req.channel_id,req.guild_id,channel_profile,guild_config),
+            endpoint_url=endpoint_url,
+            endpoint_scope=endpoint_scope,
         )
 
 

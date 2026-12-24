@@ -1,4 +1,5 @@
 from __future__ import annotations
+import re
 import time
 import hashlib
 import logging
@@ -10,11 +11,11 @@ logger = logging.getLogger("zauq.search.cache")
 
 # Category-specific TTLs in seconds
 _CATEGORY_TTL: dict[str, int] = {
-    "news": 90,         
-    "all": 300,         
+    "news": 90,
+    "all": 300,
     "github": 300,
-    "arxiv": 1800,      
-    "docs": 900,        
+    "arxiv": 1800,
+    "docs": 900,
     "wikipedia": 900,
 }
 _DEFAULT_TTL = 300
@@ -25,15 +26,20 @@ def _make_cache_key(
     query: str,
     category: str,
     max_results: int,
+    freshness: str | None = None,
 ) -> str:
-    """Deterministic cache key that covers all parameters that affect results."""
-    raw = f"{provider}|{query.lower().strip()}|{category}|{max_results}"
+    """Deterministic cache key covering all parameters that affect results."""
+    norm_query = re.sub(r"\s+", " ", (query or "").lower().strip())
+    norm_cat = (category or "all").lower().strip()
+    raw = f"{provider}|{norm_query}|{norm_cat}|{max_results}"
+    if freshness and freshness != "none":
+        raw += f"|{freshness.lower().strip()}"
     return hashlib.sha256(raw.encode()).hexdigest()[:32]
 
 
 class SearchCache:
     """
-    Bounded in-process TTL cache for search results.
+    Bounded in-process TTL cache for search results and fetched pages.
 
     No Redis required. Designed for a single-process FastAPI backend.
     Uses an OrderedDict so eviction (LRU-style) is O(1).
@@ -49,6 +55,9 @@ class SearchCache:
 
     def get(self, key: str, ttl: int) -> Any | None:
         """Return cached value if present and not expired, else None."""
+        if ttl <= 0:
+            self._misses += 1
+            return None
         entry = self._store.get(key)
         if entry is None:
             self._misses += 1
@@ -95,9 +104,14 @@ class SearchCache:
         query: str,
         category: str,
         max_results: int,
+        freshness: str | None = None,
     ) -> str:
-        return _make_cache_key(provider, query, category, max_results)
+        return _make_cache_key(provider, query, category, max_results, freshness=freshness)
+
+    def make_url_key(self, url: str) -> str:
+        return hashlib.sha256(f"fetch|{url.strip()}".encode()).hexdigest()[:32]
 
 
-# Module-level singleton
+# Module-level singletons
 search_cache = SearchCache(max_entries=256)
+fetch_cache = SearchCache(max_entries=256)

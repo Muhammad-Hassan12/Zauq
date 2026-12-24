@@ -29,11 +29,20 @@ class AttachmentItem(BaseModel):
     content_type: Optional[str] = ""
     bytes_b64: Optional[str] = None
 
+class ParticipantItem(BaseModel):
+    user_id: str
+    username: str
+    display_name: Optional[str] = None
+    global_name: Optional[str] = None
+
+
 class ChatRequest(BaseModel):
     channel_id: str
     guild_id: Optional[str] = None
     user_id: Optional[str] = None
     user_name: Optional[str] = None
+    user_display_name: Optional[str] = None
+    participants: Optional[List[ParticipantItem]] = None
     messages: List[Dict[str, Any]]
     mode_override: Optional[str] = None
     attachments: Optional[List[AttachmentItem]] = None
@@ -41,7 +50,15 @@ class ChatRequest(BaseModel):
     deep_search: Optional[bool] = False
     search_category: Optional[str] = "all"
     search_query: Optional[str] = None
+    bypass_cache: bool = False
     file_generation: bool = False
+
+    @field_validator('participants')
+    @classmethod
+    def _validate_participants(cls, v):
+        if v is None:
+            return v
+        return v[:20]
 
     @field_validator('messages')
     @classmethod
@@ -159,6 +176,49 @@ async def toggle_thinking_mode(req: ThinkingToggleRequest):
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail="Operation failed. Please try again.")
+
+class PersonaUpdateRequest(BaseModel):
+    channel_id: str
+    guild_id: Optional[str] = None
+    prompt: Optional[str] = None
+
+
+@router.get("/persona")
+async def get_channel_persona(channel_id: str = Query(..., max_length=30), guild_id: Optional[str] = Query(None, max_length=30)):
+    profile = await db_helper.get_channel_profile(channel_id)
+    guild_cfg = await db_helper.get_guild_config(guild_id) if (guild_id and guild_id != "dm") else None
+    mode = (profile or {}).get("operating_mode") or (guild_cfg or {}).get("default_mode") or "hangout"
+    custom = (profile or {}).get("system_persona_prompt")
+    return {
+        "channel_id": channel_id,
+        "mode": mode,
+        "custom_persona": custom,
+        "is_custom": bool(custom),
+    }
+
+
+@router.post("/persona")
+async def update_channel_persona(req: PersonaUpdateRequest):
+    if req.prompt is not None and len(req.prompt) > 3000:
+        raise HTTPException(status_code=400, detail="Custom persona prompt must be 3,000 characters or fewer.")
+    try:
+        res = await db_helper.set_channel_persona(
+            channel_id=req.channel_id,
+            guild_id=req.guild_id or "dm",
+            prompt=req.prompt,
+        )
+        clean_prompt = res.get("system_persona_prompt")
+        return {
+            "status": "success",
+            "channel_id": req.channel_id,
+            "custom_persona": clean_prompt,
+            "is_custom": bool(clean_prompt),
+            "persisted": res.get("_persisted", True),
+        }
+    except Exception as e:
+        logger.error(f"Failed to update channel persona: {e}")
+        raise HTTPException(status_code=500, detail="Failed to update channel persona.")
+
 
 from backend.chat.context_builder import context_builder, DEV_PERSONA_SEED, HANGOUT_PERSONA_SEED
 from backend.chat.orchestrator import chat_orchestrator

@@ -117,6 +117,8 @@ class AgentRuntime:
         auto_code_test_mode: str = "off",
         thinking_enabled: bool = False,
         deep_search: bool = False,
+        max_search_calls: Optional[int] = None,
+        max_pages_fetched: Optional[int] = None,
     ) -> AgentRunResult:
         """Run the bounded agent loop to completion.
 
@@ -177,10 +179,20 @@ class AgentRuntime:
             max_steps = settings.AGENT_DEEP_MAX_TOOL_STEPS if deep_search else settings.AGENT_MAX_TOOL_STEPS
         configured_max = settings.AGENT_DEEP_MAX_TOOL_STEPS if deep_search else settings.AGENT_MAX_TOOL_STEPS
         effective_max = max(0, min(max_steps, configured_max, GLOBAL_MAX_TOOL_STEPS))
-        budget = AgentBudget(max_tool_steps=effective_max,
-                             max_search_calls=3 if deep_search else 2,
-                             max_pages_fetched=5 if deep_search else 3,
-                             max_sandbox_calls=1 + max(0, min(settings.AUTO_CODE_REPAIR_ATTEMPTS, 1)))
+        budget = AgentBudget(
+            max_tool_steps=effective_max,
+            max_search_calls=(
+                max(0, min(int(max_search_calls), 3))
+                if max_search_calls is not None
+                else (3 if deep_search else 2)
+            ),
+            max_pages_fetched=(
+                max(0, min(int(max_pages_fetched), 5))
+                if max_pages_fetched is not None
+                else (5 if deep_search else 3)
+            ),
+            max_sandbox_calls=1 + max(0, min(settings.AUTO_CODE_REPAIR_ATTEMPTS, 1)),
+        )
 
         working_messages: List[Dict[str, Any]] = copy.deepcopy(messages)
         tools = list(tools)

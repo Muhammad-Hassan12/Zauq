@@ -121,5 +121,71 @@ class AdminSlash(commands.Cog):
         except Exception as e:
             await interaction.followup.send(f"❌ Error setting admin role: {e}", ephemeral=True)
 
+    @admin_group.command(name="health", description="Inspect live provider, search quota, Supabase migration, sandbox, and tunnel health")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def admin_health(self, interaction: discord.Interaction):
+        await interaction.response.defer(thinking=True, ephemeral=True)
+        channel_id = str(interaction.channel_id)
+        guild_id = str(interaction.guild_id) if interaction.guild_id else "dm"
+        try:
+            async with api_client(timeout=15.0) as client:
+                res = await client.get(
+                    f"{BACKEND_URL}/api/admin/health",
+                    params={"channel_id": channel_id, "guild_id": guild_id},
+                )
+                if res.status_code != 200:
+                    await interaction.followup.send(f"⚠️ Health check failed ({res.status_code}): {res.text}", ephemeral=True)
+                    return
+                d = res.json()
+                provs = d.get("providers_configured", {})
+                prov_lines = ", ".join(f"{'🟢' if ok else '⚪'} `{p}`" for p, ok in provs.items())
+
+                srch = d.get("search", {})
+                q = srch.get("serper_quota", {})
+                quota_txt = (
+                    f"{q.get('used', 0)}/{q.get('daily_limit', 0)} (auto cap {q.get('auto_limit', 0)})"
+                    if q.get("daily_limit")
+                    else "Unlimited"
+                )
+                db = d.get("database", {})
+                pending = db.get("pending_migrations", [])
+                db_val = (
+                    ("🟢 Connected" if db.get("connected") else "🔴 Disconnected")
+                    + ("\n⚠️ Pending: " + ", ".join(f"`{m}`" for m in pending) if pending else "\n✅ Schema up to date")
+                )
+
+                sb = d.get("sandbox", {})
+                sb_val = f"Docker: {'🟢' if sb.get('docker_available') else '🔴'} • Isolated: `{'Yes' if sb.get('isolated_runner') else 'No'}`"
+                mcp = d.get("mcp", {})
+                mcp_val = f"Enabled: `{mcp.get('master_enabled')}` • Connected: `{mcp.get('servers_connected')}/{mcp.get('servers_total')}`"
+                t3 = d.get("tier3", {})
+                if t3.get("configured"):
+                    t3_val = f"`{t3.get('host')}` ({t3.get('scope')}) • {'🟢 Online' if t3.get('online') else '🔴 Offline'}"
+                else:
+                    t3_val = "⚪ Not configured"
+
+                embed = discord.Embed(
+                    title="🩺 Zauq Operator Health Diagnostics",
+                    color=discord.Color.orange() if pending else discord.Color.green(),
+                )
+                embed.add_field(name="Providers", value=prov_lines or "None", inline=False)
+                embed.add_field(
+                    name="Search & Quota",
+                    value=(
+                        f"Mode: `{srch.get('auto_search_mode')}` • Serper: {'🟢' if srch.get('serper_configured') else '⚪'} • "
+                        f"arXiv: {'🟢' if srch.get('native_arxiv_enabled') else '⚪'}\nQuota (UTC): `{quota_txt}`"
+                    ),
+                    inline=False,
+                )
+                embed.add_field(name="Database & Migrations", value=db_val, inline=False)
+                embed.add_field(name="Sandbox", value=sb_val, inline=True)
+                embed.add_field(name="MCP", value=mcp_val, inline=True)
+                embed.add_field(name="Tier-3 Tunnel", value=t3_val, inline=False)
+                embed.set_footer(text=f"Auxiliary model: {d.get('auxiliary_model', 'default')}")
+                await interaction.followup.send(embed=embed, ephemeral=True)
+        except Exception as e:
+            await interaction.followup.send(f"❌ Error running health diagnostics: {e}", ephemeral=True)
+
+
 async def setup(bot: commands.Bot):
     await bot.add_cog(AdminSlash(bot))

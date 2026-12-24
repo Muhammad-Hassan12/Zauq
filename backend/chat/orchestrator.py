@@ -15,6 +15,9 @@ from backend.chat.context_builder import context_builder, ChatContext, ChatConte
 from backend.parsers.file_parser import extract_generated_files
 from backend.integrations.web_search import web_search_engine
 from backend.search.service import search_service, should_deep_search
+from backend.search.gate import decide_search, SearchDecision
+from backend.search.quota import serper_quota
+from backend.chat.mentions import sanitize_discord_mentions
 from backend.memory.metrics import log_request_metric
 from backend.memory.episodic import extract_and_store_user_memories
 from backend.security.sanitizer import sanitize_secrets
@@ -168,47 +171,131 @@ class ChatOrchestrator:
         runtime_enabled = runtime_enabled and supports_native_tools(provider, model_name) and not file_generation
         evidence_urls = set()
         search_error = None
+        research_meta: Optional[Dict[str, Any]] = None
         incomplete = False
+        followup_allowed = False
         configured_steps = settings.AGENT_DEEP_MAX_TOOL_STEPS if effective_deep else settings.AGENT_MAX_TOOL_STEPS
         step_limit = max(0, min(configured_steps, 8))
-        # Retrieval has one owner for every provider and both HTTP response modes.
-        retrieval_requested = req.enable_web_search is not False and (
-            ctx.enable_search or effective_deep or req.search_query or
-            (req.search_category and req.search_category != "all")
+
+        # Extract query strictly from raw req.messages / req.search_query — NEVER from
+        # ctx.working_messages where untrusted attachment text has been appended.
+        raw_user_text = self._extract_last_user_text(req)
+        has_attachments = bool(getattr(req, "attachments", None))
+        explicit_retrieval = (
+            req.enable_web_search is True
+            or bool(getattr(req, "deep_search", False))
+            or bool(getattr(req, "search_query", None))
+            or bool(req.search_category and req.search_category != "all")
+            or bool(ctx.enable_search and req.enable_web_search is not False)
         )
+        decision = await decide_search(
+            raw_user_text,
+            enable_web_search=True if (explicit_retrieval and req.enable_web_search is not False) else req.enable_web_search,
+            deep_search=effective_deep,
+            search_query=req.search_query,
+            search_category=req.search_category or "all",
+            has_attachments=has_attachments,
+            # In native-tool agent mode, let the model itself decide borderline calls (no redundant classifier call)
+            allow_classifier=not runtime_enabled,
+        )
+        if decision.action == "deep_search":
+            effective_deep = True
+
+        # Retrieval has one owner for every provider and both HTTP response modes.
+        retrieval_requested = req.enable_web_search is not False and decision.should_search
+        url_fetch_requested = req.enable_web_search is not False and decision.action == "fetch_only"
+
         if retrieval_requested and step_limit == 0:
             search_error = "Request tool budget disables retrieval."
         if ctx.working_messages and retrieval_requested and step_limit > 0:
             target = next((m for m in reversed(ctx.working_messages) if m.get("role") == "user"), None)
             if target:
-                query = req.search_query or target.get("content", "")
+                query = decision.query or raw_user_text
                 match = re.search(r"following query:\s*[\"']([^\"']+)", query)
                 if match:
                     query = match.group(1)
+                is_explicit = decision.source == "explicit"
+                fetch_n = 5 if effective_deep else min(max(1, settings.WEB_FETCH_MAX_PAGES), 2)
+                max_res = max(1, min(int(getattr(settings, "SERPER_QUERY_NUM_RESULTS", 10)), 10))
                 data = await search_service.search_and_fetch(
-                    query=query, max_results=5, fetch_top_n=5 if effective_deep else 2,
-                    category=req.search_category or "all",
+                    query=query,
+                    max_results=max_res,
+                    fetch_top_n=fetch_n,
+                    category=decision.category or req.search_category or "all",
+                    freshness=decision.freshness,
+                    is_explicit=is_explicit,
+                    use_planner=effective_deep,
+                    bypass_cache=bool(getattr(req, "bypass_cache", False)),
                 )
                 search_calls += data.get("search_calls", 1)
                 pages_fetched += data.get("pages_fetched", sum(bool(p.get("fetched", False)) for p in data.get("roamed_pages", [])))
-                evidence_urls = {r["url"] for r in data.get("results", []) if r.get("url")}
+                all_urls = set(data.get("all_urls") or [])
+                all_urls.update(r["url"] for r in data.get("results", []) if r.get("url"))
+                evidence_urls = all_urls
                 search_error = data.get("error")
                 success = bool(data.get("context_text")) and not search_error
                 tool_failures += int(not success)
-                target["content"] += "\n\n" + fence_tool_data("web.research", data.get("context_text") or search_error or "No live evidence was found.")
-                ctx.persona += "\nCite only URLs in the supplied evidence. Search snippets are not verified page content. If retrieval failed, state that live sources could not be verified."
-                tool_trace.append({"tool": "web.search", "success": success, "duration_ms": int((time.time()-start_time)*1000)})
+                target["content"] += "\n\n" + fence_tool_data(
+                    "web.research",
+                    data.get("context_text") or search_error or "No live evidence was found.",
+                )
+                ctx.persona += (
+                    "\n[WEB RESEARCH SYNTHESIS RULES]: Cite claims inline using [Title](url) from the supplied evidence ONLY. "
+                    "Sources are tagged [S1], [S2], ... with publication dates when known. "
+                    "Prefer newer primary sources over older secondary summaries, flag contradictions between sources, "
+                    "and explicitly note when a claim relies on a 'SEARCH SNIPPET ONLY' entry rather than a fetched page. "
+                    "If retrieval failed or quota was reached, state clearly that live sources could not be verified."
+                )
+                tool_trace.append({"tool": "web.search", "success": success, "duration_ms": int((time.time() - start_time) * 1000)})
                 tool_steps += 1
-        elif ctx.working_messages and not retrieval_requested and not runtime_enabled and req.enable_web_search is not False:
+                sources_list = data.get("sources")
+                if sources_list is None:
+                    roamed_by_url = {p.get("url"): p for p in (data.get("roamed_pages") or []) if p.get("url")}
+                    sources_list = [
+                        {
+                            "title": r.get("title") or r.get("url"),
+                            "url": r.get("url"),
+                            "published_at": r.get("published_at"),
+                            "fetched": bool((roamed_by_url.get(r.get("url")) or {}).get("fetched", False)),
+                        }
+                        for r in (data.get("results") or [])
+                        if r.get("url")
+                    ][:10]
+                research_meta = {
+                    "queries_run": len(data.get("queries") or [query]),
+                    "pages_fetched": data.get("pages_fetched", 0),
+                    "attempted_fetches": data.get("attempted_fetches", 0),
+                    "degraded": bool(data.get("degraded", False)),
+                    "from_cache": bool(data.get("from_cache", False)),
+                    "quota_exhausted": bool(data.get("quota_exhausted", False)),
+                    "provider": data.get("provider", "serper"),
+                    "freshness": data.get("freshness"),
+                    "gate_action": decision.action,
+                    "gate_reason": decision.reason,
+                    "sources": sources_list,
+                }
+                # Bounded 2-hop iterative follow-up allowed in deep agent mode when quota permits
+                if (
+                    runtime_enabled
+                    and effective_deep
+                    and not data.get("quota_exhausted", False)
+                    and (getattr(settings, "AGENT_DEEP_FOLLOWUP_SEARCHES", 0) > 0 or getattr(settings, "AGENT_DEEP_FOLLOWUP_FETCHES", 0) > 0)
+                ):
+                    followup_allowed = True
+        elif ctx.working_messages and not retrieval_requested and req.enable_web_search is not False and (
+            url_fetch_requested or not runtime_enabled
+        ):
             target = next((m for m in reversed(ctx.working_messages) if m.get("role") == "user"), None)
-            if target:
-                for url in web_search_engine.extract_urls(target.get("content", ""))[:min(2, step_limit)]:
+            if target and (url_fetch_requested or (decision.source == "legacy" and decision.action != "none")):
+                for url in web_search_engine.extract_urls(raw_user_text)[:min(2, step_limit)]:
+                    t0 = time.monotonic()
                     result = await search_service.fetch(url, max_chars=5000)
+                    dur_ms = int((time.monotonic() - t0) * 1000)
                     pages_fetched += int(result.success)
                     tool_steps += 1
                     tool_failures += int(not result.success)
                     target["content"] += "\n\n" + fence_tool_data("web.fetch", result.content if result.success else "Page retrieval failed.")
-                    tool_trace.append({"tool": "web.fetch", "success": result.success, "duration_ms": 0})
+                    tool_trace.append({"tool": "web.fetch", "success": result.success, "duration_ms": dur_ms})
         remaining_steps = max(0, step_limit - tool_steps)
         fallback_candidates = self._get_fallback_candidates(provider, model_name)
         primary_timeout = self._compute_primary_attempt_timeout(
@@ -229,7 +316,26 @@ class ChatOrchestrator:
                 guild_id=req.guild_id,
             )
             mcp_enabled = ctx.mcp_enabled if ctx.mcp_enabled is not None else feature_enabled('mcp',req.channel_id,req.guild_id)
-            selected_tools = [t for t in selected_tools if (t.source != 'mcp' or mcp_enabled) and not (retrieval_requested and t.name.startswith('web.'))]
+            selected_tools = [
+                t for t in selected_tools
+                if (t.source != 'mcp' or mcp_enabled)
+                and (not (retrieval_requested and t.name.startswith('web.')) or followup_allowed)
+            ]
+            if any(t.name.startswith("web.") for t in selected_tools):
+                if followup_allowed:
+                    ctx.persona += (
+                        "\n[FOLLOW-UP RESEARCH BUDGET]: Round-1 evidence is attached. Call web.search or web.fetch "
+                        "ONLY if a critical claim is contradicted, missing a primary source, or needs date verification."
+                    )
+                elif not retrieval_requested:
+                    ctx.persona += (
+                        "\n[CONSERVATIVE WEB ACCESS]: Default to answering from knowledge and provided context. "
+                        "Call web.search ONLY when live, post-cutoff, or verifiable external facts are strictly required. "
+                        "Prefer 1 focused query; do not search for greetings, general coding, math, or attached documents."
+                    )
+
+            followup_search_cap = int(getattr(settings, "AGENT_DEEP_FOLLOWUP_SEARCHES", 1)) if followup_allowed else None
+            followup_fetch_cap = int(getattr(settings, "AGENT_DEEP_FOLLOWUP_FETCHES", 2)) if followup_allowed else None
 
             try:
                 if primary_timeout is not None:
@@ -251,6 +357,8 @@ class ChatOrchestrator:
                             thinking_enabled=ctx.thinking_enabled,
                             deep_search=effective_deep,
                             max_steps=remaining_steps,
+                            max_search_calls=followup_search_cap,
+                            max_pages_fetched=followup_fetch_cap,
                         )
                 else:
                     run_res = await self.agent_runtime.run(
@@ -270,6 +378,8 @@ class ChatOrchestrator:
                         thinking_enabled=ctx.thinking_enabled,
                         deep_search=effective_deep,
                         max_steps=remaining_steps,
+                        max_search_calls=followup_search_cap,
+                        max_pages_fetched=followup_fetch_cap,
                     )
             except Exception as runtime_err:
                 if not fallback_candidates:
@@ -293,7 +403,12 @@ class ChatOrchestrator:
                         auto_code_test_mode=ctx.auto_code_test_mode,
                         guild_id=req.guild_id,
                     )
-                    gemini_tools = [t for t in gemini_tools if t.risk == 'read' and (t.source != 'mcp' or mcp_enabled) and not (retrieval_requested and t.name.startswith('web.'))]
+                    gemini_tools = [
+                        t for t in gemini_tools
+                        if t.risk == 'read'
+                        and (t.source != 'mcp' or mcp_enabled)
+                        and (not (retrieval_requested and t.name.startswith('web.')) or followup_allowed)
+                    ]
                     try:
                         run_res = await self.agent_runtime.run(
                             messages=ctx.working_messages,
@@ -312,6 +427,8 @@ class ChatOrchestrator:
                             thinking_enabled=ctx.thinking_enabled,
                             deep_search=effective_deep,
                             max_steps=remaining_steps,
+                            max_search_calls=followup_search_cap,
+                            max_pages_fetched=followup_fetch_cap,
                         )
                         provider = fb_provider
                         model_name = fb_model
@@ -344,30 +461,25 @@ class ChatOrchestrator:
             logger.debug("Executing request via v3 Direct Generation path.")
             pass_enable_search = False
 
+            gen_kwargs: Dict[str, Any] = {
+                "messages": ctx.working_messages,
+                "provider": provider,
+                "model_name": model_name,
+                "system_prompt": ctx.persona,
+                "temperature": ctx.temperature,
+                "media_parts": ctx.media_parts,
+                "enable_search": pass_enable_search,
+                "thinking_enabled": ctx.thinking_enabled,
+            }
+            if getattr(ctx, "endpoint_url", ""):
+                gen_kwargs["endpoint_url"] = ctx.endpoint_url
+
             try:
                 if primary_timeout is not None:
                     async with asyncio.timeout(primary_timeout):
-                        raw_response_text = await self.model_router.generate(
-                            messages=ctx.working_messages,
-                            provider=provider,
-                            model_name=model_name,
-                            system_prompt=ctx.persona,
-                            temperature=ctx.temperature,
-                            media_parts=ctx.media_parts,
-                            enable_search=pass_enable_search,
-                            thinking_enabled=ctx.thinking_enabled,
-                        )
+                        raw_response_text = await self.model_router.generate(**gen_kwargs)
                 else:
-                    raw_response_text = await self.model_router.generate(
-                        messages=ctx.working_messages,
-                        provider=provider,
-                        model_name=model_name,
-                        system_prompt=ctx.persona,
-                        temperature=ctx.temperature,
-                        media_parts=ctx.media_parts,
-                        enable_search=pass_enable_search,
-                        thinking_enabled=ctx.thinking_enabled,
-                    )
+                    raw_response_text = await self.model_router.generate(**gen_kwargs)
             except Exception as prov_err:
                 if not fallback_candidates:
                     raise prov_err
@@ -403,7 +515,10 @@ class ChatOrchestrator:
                     raise last_err
 
         if search_error:
-            raw_response_text += "\n\nLive research unavailable; current sources could not be verified."
+            if research_meta and research_meta.get("quota_exhausted"):
+                raw_response_text += f"\n\nLive research skipped: {search_error}"
+            else:
+                raw_response_text += "\n\nLive research unavailable; current sources could not be verified."
 
         if retrieval_requested:
             from backend.search.citations import validate_citations
@@ -412,6 +527,10 @@ class ChatOrchestrator:
         # Extract generated files from response
         clean_response_text, extracted_files = extract_generated_files(raw_response_text)
         clean_response_text = sanitize_secrets(clean_response_text)
+        clean_response_text, allowed_mention_ids = sanitize_discord_mentions(
+            clean_response_text,
+            getattr(req, "participants", None),
+        )
         for f in extracted_files:
             if isinstance(f, dict) and "content" in f and isinstance(f["content"], str):
                 f["content"] = sanitize_secrets(f["content"])
@@ -471,12 +590,16 @@ class ChatOrchestrator:
             "request_id": request_id,
             "incomplete": incomplete,
             "research_error": search_error,
+            "allowed_mention_user_ids": allowed_mention_ids,
         }
 
         # Include tool metadata when running in agent mode
         if runtime_enabled or tool_steps > 0:
             resp_payload["tool_trace"] = tool_trace
             resp_payload["tool_steps"] = tool_steps
+        if research_meta is not None:
+            research_meta["serper_quota"] = serper_quota.snapshot()
+            resp_payload["research_meta"] = research_meta
 
         return resp_payload
 

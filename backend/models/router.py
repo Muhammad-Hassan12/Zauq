@@ -38,8 +38,8 @@ class ModelRouter:
             default_model="qwen3.5:4b", provider_id="ollama"
         )
 
-    def _get_kaggle_client(self) -> KaggleClient:
-        return KaggleClient(tunnel_url=settings.KAGGLE_TUNNEL_URL)
+    def _get_kaggle_client(self, tunnel_url: Optional[str] = None) -> KaggleClient:
+        return KaggleClient(tunnel_url=tunnel_url or settings.KAGGLE_TUNNEL_URL)
 
     async def _handle_audio_fallback(self, messages: List[Dict[str, Any]], media_parts: Optional[List[Dict[str, str]]]):
         """Transcribes audio attachments for text-only model providers."""
@@ -170,7 +170,8 @@ class ModelRouter:
         media_parts: Optional[List[Dict[str, str]]] = None,
         image_parts: Optional[List[Dict[str, str]]] = None,
         enable_search: bool = False,
-        thinking_enabled: bool = False
+        thinking_enabled: bool = False,
+        endpoint_url: Optional[str] = None,
     ) -> str:
         provider = normalize_provider_id(provider)
         combined_media = (media_parts or []) + (image_parts or [])
@@ -230,8 +231,8 @@ class ModelRouter:
             return await ollama.generate(messages, system_prompt, temperature, model_name=target_model, thinking_enabled=thinking_enabled)
 
         elif provider == "kaggle":
-            kaggle = self._get_kaggle_client()
-            return await kaggle.generate(messages, system_prompt, temperature)
+            kaggle = self._get_kaggle_client(tunnel_url=endpoint_url)
+            return await kaggle.generate(messages, system_prompt, temperature, model_name=target_model)
 
         else:
             raise ValueError(f"Unknown model provider: '{provider}'")
@@ -246,7 +247,8 @@ class ModelRouter:
         media_parts: Optional[List[Dict[str, str]]] = None,
         image_parts: Optional[List[Dict[str, str]]] = None,
         enable_search: bool = False,
-        thinking_enabled: bool = False
+        thinking_enabled: bool = False,
+        endpoint_url: Optional[str] = None,
     ) -> AsyncGenerator[str, None]:
         provider = normalize_provider_id(provider)
         combined_media = (media_parts or []) + (image_parts or [])
@@ -315,8 +317,8 @@ class ModelRouter:
                 yield chunk
 
         elif provider == "kaggle":
-            kaggle = self._get_kaggle_client()
-            async for chunk in kaggle.generate_stream(messages, system_prompt, temperature):
+            kaggle = self._get_kaggle_client(tunnel_url=endpoint_url)
+            async for chunk in kaggle.generate_stream(messages, system_prompt, temperature, model_name=target_model):
                 yield chunk
 
         else:

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 from typing import List, Dict, Any, Optional
+from backend.config import settings
 from backend.memory.db import db_helper
 from backend.memory.embeddings import embedding_client
 from backend.models.router import model_router
@@ -109,14 +110,32 @@ async def extract_and_store_user_memories(
     if not messages or not db_helper.supabase:
         return
 
+    # Skip trivial short messages (e.g. "ok", "thanks", "lol") to save background LLM calls
+    min_chars = max(0, int(getattr(settings, "MEMORY_EXTRACTION_MIN_CHARS", 25)))
+    last_user_msg = next((m.get("content", "") for m in reversed(messages) if m.get("role") == "user"), "")
+    if min_chars > 0 and isinstance(last_user_msg, str) and len(last_user_msg.strip()) < min_chars:
+        return
+
+    # Route background extraction to a cheap auxiliary model when Gemini is configured
+    if settings.GEMINI_API_KEY:
+        eff_provider = "gemini"
+        eff_model = (
+            getattr(settings, "AUXILIARY_MODEL", "")
+            or getattr(settings, "GEMINI_FALLBACK_MODEL", "")
+            or getattr(settings, "GEMINI_DEFAULT_MODEL", "gemini-2.5-flash")
+        ).strip()
+    else:
+        eff_provider = provider
+        eff_model = model_name
+
     transcript_text = "\n".join([f"{msg['role']}: {msg['content']}" for msg in messages])
     extraction_user_prompt = f"Transcript:\n{transcript_text}\n\nExtract facts for User ID: {user_id}"
 
     try:
         raw_output = await model_router.generate(
             messages=[{"role": "user", "content": extraction_user_prompt}],
-            provider=provider,
-            model_name=model_name,
+            provider=eff_provider,
+            model_name=eff_model,
             system_prompt=EXTRACTION_SYSTEM_PROMPT,
             temperature=0.1
         )
@@ -131,9 +150,6 @@ async def extract_and_store_user_memories(
 
         if not facts:
             return
-
-        # Prune expired memories before adding new ones (keep memory clean)
-        asyncio.create_task(db_helper.delete_expired_memories(min_importance=0.15))
 
         for item in facts:
             fact_str = item.get("fact", "").strip()

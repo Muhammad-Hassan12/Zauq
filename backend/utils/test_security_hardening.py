@@ -86,13 +86,16 @@ async def run_security_tests():
     assert hasattr(meme_slash, "tempfile"), "MemeSlash missing 'tempfile' module import"
     print("   ✅ Meme command module imports verified.\n")
 
-    # 5. Creator Persona Grounding
-    print("5. Testing Creator Persona Grounding...")
-    assert "Syed Muhammad Hassan" in DEV_PERSONA_SEED, "DEV_PERSONA_SEED missing creator name"
-    assert "AgenticEra Systems" in DEV_PERSONA_SEED, "DEV_PERSONA_SEED missing AgenticEra Systems"
-    assert "Syed Muhammad Hassan" in HANGOUT_PERSONA_SEED, "HANGOUT_PERSONA_SEED missing creator name"
-    assert "AgenticEra Systems" in HANGOUT_PERSONA_SEED, "HANGOUT_PERSONA_SEED missing AgenticEra Systems"
-    print("   ✅ Creator persona grounding verified: Syed Muhammad Hassan / AgenticEra Systems.\n")
+    # 5. Neutral Open-Source Persona Seeds (no hardcoded creator/company spam)
+    print("5. Testing Neutral Open-Source Persona Seeds...")
+    from backend.security.prompt_guard import PROMPT_INJECTION_DIRECTIVE
+    assert PROMPT_INJECTION_DIRECTIVE in DEV_PERSONA_SEED, "DEV_PERSONA_SEED missing prompt injection directive"
+    assert PROMPT_INJECTION_DIRECTIVE in HANGOUT_PERSONA_SEED, "HANGOUT_PERSONA_SEED missing prompt injection directive"
+    assert "Syed Muhammad Hassan" not in DEV_PERSONA_SEED, "DEV_PERSONA_SEED should not hardcode creator name"
+    assert "AgenticEra Systems" not in DEV_PERSONA_SEED, "DEV_PERSONA_SEED should not hardcode org name"
+    assert "Syed Muhammad Hassan" not in HANGOUT_PERSONA_SEED, "HANGOUT_PERSONA_SEED should not hardcode creator name"
+    assert "AgenticEra Systems" not in HANGOUT_PERSONA_SEED, "HANGOUT_PERSONA_SEED should not hardcode org name"
+    print("   ✅ Neutral persona seeds verified (attribution lives in LICENSE, /info, and optional lore).\n")
 
     # 6. License Verification
     print("6. Testing Apache 2.0 License File...")

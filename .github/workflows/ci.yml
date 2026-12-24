@@ -1,4 +1,4 @@
-name: Zauq v4 release gates
+name: Zauq v4.5.0 release gates
 on:
   push:
     branches: [main]

@@ -7,6 +7,14 @@ from backend.tools.base import ToolSpec
 from backend.tools.registry import ToolRegistry, tool_registry
 from backend.models.capabilities import supports_native_tools
 from backend.integrations.web_search import web_search_engine
+from backend.search.gate import (
+    _BORDERLINE_FACTUAL_RE,
+    _CODE_OR_GENERAL_TASK_RE,
+    _EXPLICIT_WEB_RE,
+    _GREETING_OR_ACK_RE,
+    _UNAMBIGUOUS_LIVE_RE,
+    strip_code_segments,
+)
 
 logger = logging.getLogger("zauq.agent.capability_router")
 
@@ -46,10 +54,19 @@ class CapabilityRouter:
         return bool(_URL_PATTERN.search(text))
 
     def has_search_intent(self, text: str) -> bool:
-        """Check if text expresses search intent or requires current web knowledge."""
+        """Check if text expresses search intent or may require current web knowledge."""
         if not text:
             return False
-        return web_search_engine.should_search_web(text)
+        cleaned = strip_code_segments(text)
+        if not cleaned or _GREETING_OR_ACK_RE.match(cleaned):
+            return False
+        if _EXPLICIT_WEB_RE.search(cleaned) or _UNAMBIGUOUS_LIVE_RE.search(cleaned):
+            return True
+        if web_search_engine.should_search_web(cleaned):
+            return True
+        if _CODE_OR_GENERAL_TASK_RE.search(cleaned):
+            return False
+        return bool(_BORDERLINE_FACTUAL_RE.search(cleaned))
 
     def has_code_intent(self, text: str) -> bool:
         """Check if user explicitly asks to run/execute code."""

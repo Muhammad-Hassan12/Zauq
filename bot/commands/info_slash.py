@@ -3,17 +3,9 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from backend.config import settings
+from backend.models.catalog import get_provider
 from backend.version import ZAUQ_VERSION
 from bot.api import BACKEND_URL, api_client
-
-PROVIDER_DISPLAY_NAMES = {
-    "gemini": "Google AI Studio",
-    "google": "Google AI Studio",
-    "digitalocean": "DigitalOcean Gradient",
-    "do": "DigitalOcean Gradient",
-    "ollama": "Local VPS Ollama",
-    "kaggle": "Kaggle T4 Tunnel"
-}
 
 class InfoSlash(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -40,7 +32,8 @@ class InfoSlash(commands.Cog):
                 caps = data.get("capabilities", {})
 
                 provider_raw = model.get("provider", "gemini").lower()
-                provider_name = PROVIDER_DISPLAY_NAMES.get(provider_raw, provider_raw.title())
+                prov_spec = get_provider(provider_raw)
+                provider_name = prov_spec.display_name if prov_spec else provider_raw.title()
                 model_name = model.get("model_name", "gemini-2.5-flash")
                 tier = model.get("tier", 1)
 
@@ -73,6 +66,8 @@ class InfoSlash(commands.Cog):
                     f"• **Active Model:** `{model_name}`\n"
                     f"• **Scope:** {scope_badge}"
                 )
+                if model.get("endpoint_host"):
+                    model_field_val += f"\n• **Tier-3 Host:** `{model['endpoint_host']}` ({model.get('endpoint_scope', 'channel')})"
                 embed.add_field(name="⚡ Active Model & Routing", value=model_field_val, inline=False)
 
                 # 2. Operating Persona & Execution

@@ -7,11 +7,12 @@ Defends against Server-Side Request Forgery across:
 """
 
 from __future__ import annotations
+import asyncio
 import ipaddress
 import logging
 import socket
 import urllib.parse
-from typing import Set
+from typing import List, Set
 
 logger = logging.getLogger("zauq.security.ssrf")
 
@@ -108,6 +109,106 @@ def is_safe_public_url(url: str) -> bool:
     except Exception as exc:
         logger.debug(f"SSRF validation rejected '{url}': {exc}")
         return False
+
+
+def resolve_and_validate_public_ips(hostname: str, port: int) -> List[str]:
+    """Resolve hostname synchronously and ensure every returned IP is public."""
+    hostname_lower = (hostname or "").lower().strip("[]")
+    if not hostname_lower or hostname_lower in _BLOCKED_HOSTNAMES:
+        raise ValueError("Restricted destination")
+    try:
+        direct_ip = ipaddress.ip_address(hostname_lower)
+        if not is_safe_ip_address(direct_ip):
+            raise ValueError("Restricted destination")
+        return [str(direct_ip)]
+    except ValueError as exc:
+        if str(exc) == "Restricted destination":
+            raise
+
+    addr_info = socket.getaddrinfo(hostname, port, 0, socket.SOCK_STREAM)
+    ips: List[str] = []
+    seen: Set[str] = set()
+    for _family, _type, _proto, _canon, sockaddr in addr_info:
+        ip_str = sockaddr[0]
+        if not is_safe_ip_address(ipaddress.ip_address(ip_str)):
+            raise ValueError("Restricted destination")
+        if ip_str not in seen:
+            seen.add(ip_str)
+            ips.append(ip_str)
+    if not ips:
+        raise ValueError("Restricted destination")
+    return ips
+
+
+async def is_safe_public_url_async(url: str) -> bool:
+    """Async wrapper for SSRF validation so DNS resolution never blocks the event loop."""
+    return await asyncio.to_thread(is_safe_public_url, url)
+
+
+def _normalize_tier3_base_url(url: str) -> tuple[bool, str, str]:
+    """Validate syntax, HTTPS scheme, no credentials, and strip common API suffixes."""
+    if not url or not isinstance(url, str):
+        return False, "", "Endpoint URL cannot be empty."
+    raw = url.strip()
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except Exception as exc:
+        return False, "", f"Malformed URL: {exc}"
+    if parsed.scheme.lower() != "https":
+        return False, "", "Tier-3 tunnel URL must use https:// (plaintext http:// is not permitted)."
+    if not parsed.hostname:
+        return False, "", "Invalid URL: missing hostname."
+    if parsed.username or parsed.password:
+        return False, "", "Embedded credentials are not permitted in Tier-3 endpoint URLs."
+    if parsed.query or parsed.fragment:
+        return False, "", "Query parameters and fragments are not permitted in Tier-3 base URLs."
+
+    path = (parsed.path or "").rstrip("/")
+    for suffix in ("/v1/chat/completions", "/v1/models", "/v1", "/health"):
+        if path.lower().endswith(suffix):
+            path = path[: -len(suffix)].rstrip("/")
+            break
+
+    host = parsed.hostname.lower()
+    netloc = f"{host}:{parsed.port}" if parsed.port and parsed.port != 443 else host
+    normalized = urllib.parse.urlunsplit(("https", netloc, path, "", "")).rstrip("/")
+    return True, normalized, ""
+
+
+def _check_tier3_host_allowlist(hostname: str) -> tuple[bool, str]:
+    from backend.config import settings
+    raw_allow = (getattr(settings, "TIER3_ALLOWED_HOSTS", "") or "").strip()
+    if not raw_allow:
+        return True, ""
+    allowed = [h.strip().lower().lstrip(".") for h in raw_allow.split(",") if h.strip()]
+    if not allowed:
+        return True, ""
+    host = hostname.lower().strip("[]")
+    if any(host == suffix or host.endswith("." + suffix) for suffix in allowed):
+        return True, ""
+    return False, f"Host '{host}' is not in TIER3_ALLOWED_HOSTS ({', '.join(allowed)})."
+
+
+def validate_tier3_endpoint_url(url: str) -> tuple[bool, str, str]:
+    """Validate a dynamic Tier-3 worker URL (HTTPS, optional allowlist, public-only IPs)."""
+    ok, normalized, err = _normalize_tier3_base_url(url)
+    if not ok:
+        return False, "", err
+    parsed = urllib.parse.urlsplit(normalized)
+    host_ok, host_err = _check_tier3_host_allowlist(parsed.hostname or "")
+    if not host_ok:
+        return False, "", host_err
+    port = parsed.port or 443
+    try:
+        resolve_and_validate_public_ips(parsed.hostname or "", port)
+    except Exception:
+        return False, "", "Tier-3 endpoint URL must resolve strictly to public internet IP addresses."
+    return True, normalized, ""
+
+
+async def validate_tier3_endpoint_url_async(url: str) -> tuple[bool, str, str]:
+    """Non-blocking wrapper around validate_tier3_endpoint_url."""
+    return await asyncio.to_thread(validate_tier3_endpoint_url, url)
 
 
 def validate_mcp_endpoint_url(url: str, allow_operator_private: bool = True) -> tuple[bool, str]:

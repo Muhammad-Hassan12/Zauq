@@ -29,20 +29,22 @@ Created by **Syed Muhammad Hassan / AgenticEra Systems**. [Apache 2.0](LICENSE).
 
 v4 introduces a bounded agent runtime: a supported model can request selected tools, inspect their results and produce an answer within enforced budgets. Web research uses Serper, code runs through a separate Docker runner, and external integrations use operator-configured MCP servers. Mutating tools require signed, expiring approval before execution.
 
+**v4.5.0** expands this with a 3-tier low-credit internet access gate and daily Serper quota/reserve, hybrid free arXiv Atom API + Serper deep research (RRF fusion, block-aware HTML/PDF extraction, and interactive `/search` buttons), Discord multi-user recognition with allowlist-enforced mentions, neutral open-source default personas with `/persona` and thresholded guild/global lore, `/memory list|delete`, `/admin health` live diagnostics (including pending migration detection), dynamic per-channel/per-server Tier-3 HTTPS tunnels (`/model tunnel` and admin chat shortcut), `AUXILIARY_MODEL` routing for background tasks, and bot lifecycle/security hardening.
+
 The project keeps the existing memory, lore, moderation, voice, media, XP and reminder features. Its deployment separates the Discord client, FastAPI backend and sandbox runner, without requiring Redis, Celery, a browser runtime or a local model. **Agent and MCP master flags default to off**, allowing operators to introduce them gradually.
 
 ## Features
 
 | Area | Shipped behavior |
 | --- | --- |
-| Chat | Mentions, replies, DMs and thread conversations; Dev and Hangout personas |
+| Chat | Mentions, replies, DMs and bot/relevant threads; multi-user speaker recognition & safe allowlisted mentions; Dev, Hangout, and custom `/persona` prompts |
 | Models | Direct Gemini, Claude, Qwen, DeepSeek and DigitalOcean clients; optional Ollama and Kaggle workers |
-| Research | Serper search with six categories; public-page fetching; bounded multi-query deep research |
+| Research | Smart 3-tier internet gating, daily Serper quota/reserve, hybrid arXiv Atom API + Serper search (6 categories), block-aware HTML/PDF fetching, RRF deep research |
 | Agent | Selected tools only, validated JSON arguments, resource budgets, duplicate-call detection and total deadlines |
 | Sandbox | Python, JavaScript and Bash; separate runner; no network in execution containers; explicit channel permissions |
 | MCP | Operator-configured stdio and Streamable HTTP servers; explicit tool grants, risk classifications and guild scope |
 | Approvals | Signed, expiring previews; initiating user or Discord administrator approval; atomic single-use execution claim |
-| Memory | Optional Supabase episodic facts and lore retrieval, with embeddings and decay |
+| Memory | Optional Supabase episodic facts (with `/memory list|delete`) and thresholded guild/global lore retrieval, with embeddings and decay |
 | Community | XP/rank, reminders, moderation, trivia, summarization, exports, memes, images and TTS |
 
 Thinking, images, audio and native tool support depend on the selected model **and** its transport. Unsupported media may use Gemini OCR or audio transcription, so a local text model does not guarantee entirely local processing. Provider fallback is disclosed in response metadata. Model autocomplete is a suggestion list, not an account availability probe.
@@ -53,7 +55,9 @@ Dev and Hangout personas support technical and conversational use. Channel prefe
 
 ### Research and code verification
 
-Quick and deep research share one retrieval service, with category filters, bounded page fetching and source attribution. Failed pages are labeled as search snippets. Python, JavaScript and Bash snippets run in execution containers with networking disabled, resource limits and read-only code mounts. Automatic testing supports `off`, `auto` and `always`, independently of channel execution permission.
+Autonomous web access is controlled by a **3-tier smart gate** (`AUTO_SEARCH_MODE=smart`) that skips greetings, coding/math/writing tasks, code blocks, and attachment-only questions before hitting any paid API, routes URL-only prompts to direct fetching, triggers immediately on unambiguous live queries, and runs a fail-closed micro-classifier only for borderline factual questions. A daily UTC **Serper quota guard** (`SERPER_DAILY_CALL_LIMIT`, default `50`) reserves a configurable share (`SERPER_AUTO_RESERVE_PERCENT`, default `20%`) for explicit `/search` commands; cache hits consume zero quota.
+
+Quick and deep research share one retrieval service with **up to 10 results per Serper credit**, `tbs` freshness filters, URL canonicalization, **Reciprocal Rank Fusion (RRF)**, domain diversity caps, fetch backfill on failed pages, block-aware HTML and PDF extraction, URL fetch caching, a Jina circuit breaker, soft-error/bot-wall detection, and numbered `[S1]` evidence attribution with publication dates. For `category:arxiv`, **hybrid mode** pairs the free public **arXiv Atom API** (no key required) with Serper so exact IDs and focused academic queries cost zero Serper credits while fuzzy/comparative queries and deep research seamlessly use or fuse Serper results. Failed pages are labeled as search snippets. Python, JavaScript and Bash snippets run in execution containers with networking disabled, resource limits and read-only code mounts. Automatic testing supports `off`, `auto` and `always`, independently of channel execution permission.
 
 ### External tools with reviewable actions
 
@@ -90,7 +94,7 @@ Only the runner receives Docker access in Compose. It transfers code through an 
 | --- | --- | --- |
 | **1 — Cloud APIs** | `gemini`, `digitalocean`, `anthropic`, `qwen`, `deepseek` | Credentials for the selected provider; Qwen also needs its regional/workspace endpoint |
 | **2 — Local model server** | `ollama` | A reachable Ollama endpoint and an installed model |
-| **3 — GPU worker** | `kaggle` | A reachable configured worker/tunnel |
+| **3 — GPU worker** | `kaggle` | Per-channel or per-server HTTPS tunnel URL via `/model tunnel` (or admin chat shortcut), optional `KAGGLE_API_KEY`, or `.env` `KAGGLE_TUNNEL_URL` |
 
 Selection follows **channel override → server default → system default**. `/model set` changes the channel or server selection; `/model status` explains the effective choice. The provider catalog is centralized in [backend/models/catalog.py](backend/models/catalog.py), with model-specific behavior in [capabilities.py](backend/models/capabilities.py).
 
@@ -167,13 +171,20 @@ The complete template is [.env.example](.env.example). Important settings are:
 | `INTERNAL_API_KEY` | Shared bot/backend/runner authentication and pending-action signing |
 | `GEMINI_API_KEY`, `DO_MODEL_ACCESS_KEY`, `ANTHROPIC_API_KEY`, `QWEN_API_KEY`, `DEEPSEEK_API_KEY` | Configure the providers you use |
 | `SUPABASE_URL`, `SUPABASE_KEY` | Persistent profiles, memory, approvals and telemetry |
-| `SERPER_API_KEY` | Search credentials; Serper is the implemented search provider |
+| `SERPER_API_KEY` | Search credentials; Serper is the configured web search provider |
+| `AUTO_SEARCH_MODE`, `AUTO_SEARCH_CLASSIFIER_ENABLED` | Autonomous internet access gate (`smart` \| `strict` \| `off` \| `legacy`) and Tier-2 fail-closed classifier |
+| `SERPER_DAILY_CALL_LIMIT`, `SERPER_AUTO_RESERVE_PERCENT` | Daily UTC cap on uncached Serper calls (`50`) and explicit `/search` reserve share (`20%`) |
+| `SEARCH_ENABLE_NATIVE_ARXIV` | Hybrid free arXiv Atom API (no key required) paired with Serper for `category:arxiv` |
+| `JINA_API_KEY`, `WEB_FETCH_CACHE_TTL_SECONDS` | Optional Jina Reader bearer key and URL fetch cache TTL |
+| `RESEARCH_PLANNER_ENABLED` | Optional lightweight LLM query planner for deep research (neutral fallback if unavailable) |
 | `AGENT_RUNTIME_ENABLED`, `MCP_ENABLED` | Master switches; both default to `false` |
 | `AGENT_ALLOWED_GUILD_IDS`, `AGENT_ALLOWED_CHANNEL_IDS` | Operator restrictions on agent rollout |
 | `MCP_ALLOWED_GUILD_IDS`, `MCP_ALLOWED_CHANNEL_IDS` | Operator restrictions on MCP rollout; server tool scopes also apply |
 | `SANDBOX_RUNNER_URL` | Separate execution service endpoint |
 | `AUTO_CODE_TEST_DEFAULT` | Default auto-test policy: `off`, `auto` or `always` |
-| `MODEL_PRICING_JSON` | Optional per-provider/model input and output rates for cost estimates |
+| `KAGGLE_TUNNEL_URL`, `KAGGLE_API_KEY`, `TIER3_ALLOWED_HOSTS` | Optional Tier-3 fallback URL, worker bearer secret, and HTTPS host-suffix allowlist (dynamic per-channel/server URLs use `/model tunnel`) |
+| `AUXILIARY_MODEL`, `MEMORY_EXTRACTION_MIN_CHARS` | Cheap background model for memory extraction/moderation (defaults to `GEMINI_FALLBACK_MODEL`) and minimum message length |
+| `LORE_MATCH_THRESHOLD`, `DISCORD_MAX_MENTIONS_PER_REPLY` | Minimum cosine similarity for semantic lore (`0.58`) and max distinct Discord user mentions per reply (`3`) |
 
 Saved channel/server preferences cannot bypass a disabled master flag or operator allowlist. MCP server scope and tool grants add further restrictions. See [scoped rollout](DEPLOYMENT.md#scoped-rollout) and the disabled templates in [config/mcp_servers.example.json](config/mcp_servers.example.json).
 
@@ -183,18 +194,18 @@ For an isolated local backend experiment, `DEVELOPMENT_MODE=true` explicitly per
 
 | Command family | Purpose |
 | --- | --- |
-| `/info`, `/model status`, `/model set`, `/model reset` | Inspect the engine and choose channel/server models |
-| `/mode`, `/mode_reset`, `/thinking` | Set persona and supported native-reasoning preferences |
+| `/info`, `/model status`, `/model set`, `/model tunnel`, `/model reset` | Inspect the engine, select channel/server models, and connect dynamic Tier-3 HTTPS tunnels |
+| `/mode`, `/mode_reset`, `/persona`, `/thinking` | Set operating mode, custom channel persona/presets, and native-reasoning preferences |
 | `/search` | Quick/deep research with `all`, `github`, `arxiv`, `docs`, `wikipedia` or `news` categories |
 | `/run`, `/sandbox status`, `/sandbox auto_mode` | Manual execution and automatic testing policy |
 | `/agent status`, `/agent tools`, `/agent enable` | Runtime status, registry and scoped preference |
 | `/mcp status`, `/mcp tools` | External server health and guild-visible tools |
 | `/file generate`, `/create_file`, `/export`, `/summarize` | Generate downloads, export or summarize context |
-| `/remember`, `/ingest_repo`, `/github pr`, `/github issue` | Lore ingestion and GitHub item summaries |
+| `/remember`, `/ingest_repo`, `/github pr`, `/github issue` | Server/global lore ingestion and GitHub item summaries |
 | `/voice`, `/tts`, `/image`, `/meme`, `/trivia` | Voice, media and community activities |
 | `/remind`, `/rank`, `/leaderboard`, `/stats` | Reminders, participation and usage statistics |
-| `/moderation`, `/admin` | Server moderation and administrative controls |
-| `/forget`, `/privacy` | Delete existing episodic facts and inspect disclosure |
+| `/moderation`, `/admin` | Server moderation, roles, and `/admin health` diagnostics |
+| `/memory list`, `/memory delete`, `/forget`, `/privacy` | Inspect/delete individual or all episodic facts and inspect disclosure |
 
 Examples below show command options; use Discord's selector for choice fields:
 
@@ -216,8 +227,10 @@ Examples below show command options; use Discord's selector for choice fields:
 | Normal/deep agent steps | Defaults of **4 / 6**; global ceiling of **8** |
 | Normal/deep request duration | Caps of **90 / 180 seconds**, including context, retrieval and fallback |
 | Explicit file generation | Separate **600-second** direct-generation cap |
-| Quick research | One query; up to two fetched pages |
-| Deep research | Up to three queries plus one empty-result fallback; five unique pages; 50,000-character evidence ceiling |
+| Quick research | One query (up to 10 ranked candidates); up to two fetched pages |
+| Deep research | Up to three planned queries plus one empty-result fallback; RRF fusion with domain diversity; up to five unique fetched pages (with bounded backfill on failure); 50,000-character evidence ceiling |
+| Agent deep follow-up | Optional `1` extra search / `2` extra fetches in agent mode when quota permits |
+| Serper daily cap | Default **50** uncached calls/UTC day (`20%` reserved for explicit `/search`); cache hits and native arXiv calls cost `0` |
 | Sandbox execution | Default **8 seconds**; maximum **30 seconds**; one optional corrected retry |
 | Sandbox output | Default **12,000-character** combined stdout/stderr cap |
 | Sandbox concurrency | Default **one** execution at a time |

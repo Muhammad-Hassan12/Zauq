@@ -48,10 +48,19 @@ def _is_transient_db_error(exc: Exception) -> bool:
     )
 
 
+def _is_missing_column_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return "42703" in msg or ("column" in msg and "does not exist" in msg) or "pgrst204" in msg
+
+
 class DatabaseHelper:
     def __init__(self):
         self.supabase: Optional[Client] = None
         self._reconnect_lock = asyncio.Lock()
+        # Local runtime fallbacks when Supabase is unavailable or migration 007 is pending
+        self._local_channel_endpoints: Dict[str, str] = {}
+        self._local_guild_endpoints: Dict[str, str] = {}
+        self._local_channel_personas: Dict[str, Optional[str]] = {}
         if settings.SUPABASE_URL and settings.SUPABASE_KEY:
             try:
                 self.supabase = _create_supabase_client()
@@ -114,17 +123,44 @@ class DatabaseHelper:
                 return default
             raise exc
 
+    async def _ensure_guild_exists(self, guild_id: str) -> None:
+        """Create a minimal guild_configs row only if absent (never clobbering guild_name/defaults)."""
+        if not self.supabase or not guild_id:
+            return
+        existing = await self.get_guild_config(guild_id)
+        if existing:
+            return
+        try:
+            await self._run_db(
+                lambda: self.supabase.table("guild_configs").upsert(
+                    {"guild_id": guild_id, "guild_name": f"Guild {guild_id}"}
+                ).execute(),
+                op_name="ensure_guild_exists",
+            )
+        except Exception as e:
+            logger.debug(f"Guild auto-create skipped for {guild_id}: {e}")
+
     # Guild Configs
     async def get_guild_config(self, guild_id: str) -> Optional[Dict[str, Any]]:
-        if not self.supabase or not guild_id or guild_id == "dm":
+        if not guild_id or guild_id == "dm":
             return None
-        res = await self._run_db(
-            lambda: self.supabase.table("guild_configs").select("*").eq("guild_id", guild_id).execute(),
-            default=None,
-            degrade_on_error=True,
-            op_name="get_guild_config",
-        )
-        return res.data[0] if (res and res.data) else None
+        row: Optional[Dict[str, Any]] = None
+        if self.supabase:
+            res = await self._run_db(
+                lambda: self.supabase.table("guild_configs").select("*").eq("guild_id", guild_id).execute(),
+                default=None,
+                degrade_on_error=True,
+                op_name="get_guild_config",
+            )
+            row = dict(res.data[0]) if (res and res.data) else None
+        local_ep = self._local_guild_endpoints.get(guild_id)
+        if row is not None:
+            if not row.get("default_endpoint_url") and local_ep:
+                row["default_endpoint_url"] = local_ep
+            return row
+        if local_ep:
+            return {"guild_id": guild_id, "default_endpoint_url": local_ep}
+        return None
 
     async def upsert_guild_config(
         self,
@@ -136,13 +172,37 @@ class DatabaseHelper:
         default_model_name: Optional[str] = None,
         admin_role_id: Optional[str] = None,
         moderation_enabled: Optional[bool] = None,
-        moderation_sensitivity: Optional[str] = None
+        moderation_sensitivity: Optional[str] = None,
+        default_endpoint_url: Optional[str] = None,
+        clear_default_endpoint: bool = False,
     ) -> Dict[str, Any]:
-        if not self.supabase or not guild_id or guild_id == "dm":
+        if not guild_id or guild_id == "dm":
             return {"guild_id": guild_id}
 
+        if clear_default_endpoint:
+            self._local_guild_endpoints.pop(guild_id, None)
+        elif default_endpoint_url:
+            self._local_guild_endpoints[guild_id] = default_endpoint_url
+
+        if not self.supabase:
+            out: Dict[str, Any] = {"guild_id": guild_id}
+            if default_tier is not None:
+                out["default_tier"] = default_tier
+            if default_provider:
+                out["default_provider"] = default_provider
+            if default_model_name:
+                out["default_model_name"] = default_model_name
+            if default_endpoint_url:
+                out["default_endpoint_url"] = default_endpoint_url
+            out["_endpoint_persisted"] = False
+            return out
+
         existing = await self.get_guild_config(guild_id) or {}
-        payload = {
+        effective_endpoint = (
+            None if clear_default_endpoint
+            else (default_endpoint_url if default_endpoint_url is not None else existing.get("default_endpoint_url"))
+        )
+        payload: Dict[str, Any] = {
             "guild_id": guild_id,
             "guild_name": guild_name or existing.get("guild_name", f"Guild {guild_id}"),
             "default_mode": default_mode or existing.get("default_mode", "hangout"),
@@ -151,25 +211,58 @@ class DatabaseHelper:
             "default_model_name": default_model_name or existing.get("default_model_name", "gemini-2.5-flash"),
             "admin_role_id": admin_role_id if admin_role_id is not None else existing.get("admin_role_id"),
             "moderation_enabled": moderation_enabled if moderation_enabled is not None else existing.get("moderation_enabled", False),
-            "moderation_sensitivity": moderation_sensitivity or existing.get("moderation_sensitivity", "medium")
+            "moderation_sensitivity": moderation_sensitivity or existing.get("moderation_sensitivity", "medium"),
         }
-        res = await self._run_db(
-            lambda: self.supabase.table("guild_configs").upsert(payload).execute(),
-            op_name="upsert_guild_config",
-        )
-        return res.data[0] if (res and res.data) else payload
+        include_endpoint = clear_default_endpoint or default_endpoint_url is not None or (existing.get("default_endpoint_url") is not None)
+        if include_endpoint:
+            payload["default_endpoint_url"] = effective_endpoint
+
+        try:
+            res = await self._run_db(
+                lambda: self.supabase.table("guild_configs").upsert(payload).execute(),
+                op_name="upsert_guild_config",
+            )
+            row = dict(res.data[0]) if (res and res.data) else dict(payload)
+            row["_endpoint_persisted"] = True
+            return row
+        except Exception as exc:
+            if include_endpoint and _is_missing_column_error(exc):
+                logger.warning("guild_configs.default_endpoint_url missing (run migration 007); caching in memory.")
+                payload.pop("default_endpoint_url", None)
+                res = await self._run_db(
+                    lambda: self.supabase.table("guild_configs").upsert(payload).execute(),
+                    op_name="upsert_guild_config_compat",
+                )
+                row = dict(res.data[0]) if (res and res.data) else dict(payload)
+                if effective_endpoint:
+                    row["default_endpoint_url"] = effective_endpoint
+                row["_endpoint_persisted"] = False
+                return row
+            raise
 
     # Channel Profiles
     async def get_channel_profile(self, channel_id: str) -> Optional[Dict[str, Any]]:
-        if not self.supabase or not channel_id:
+        if not channel_id:
             return None
-        res = await self._run_db(
-            lambda: self.supabase.table("channel_profiles").select("*").eq("channel_id", channel_id).execute(),
-            default=None,
-            degrade_on_error=True,
-            op_name="get_channel_profile",
-        )
-        return res.data[0] if (res and res.data) else None
+        row: Optional[Dict[str, Any]] = None
+        if self.supabase:
+            res = await self._run_db(
+                lambda: self.supabase.table("channel_profiles").select("*").eq("channel_id", channel_id).execute(),
+                default=None,
+                degrade_on_error=True,
+                op_name="get_channel_profile",
+            )
+            row = dict(res.data[0]) if (res and res.data) else None
+        if row is not None:
+            if not row.get("system_persona_prompt") and channel_id in self._local_channel_personas:
+                row["system_persona_prompt"] = self._local_channel_personas[channel_id]
+            return row
+        if channel_id in self._local_channel_personas and self._local_channel_personas[channel_id]:
+            return {
+                "channel_id": channel_id,
+                "system_persona_prompt": self._local_channel_personas[channel_id],
+            }
+        return None
 
     async def upsert_channel_profile(
         self, channel_id: str, guild_id: str, operating_mode: str,
@@ -190,15 +283,9 @@ class DatabaseHelper:
                 "operating_mode": operating_mode,
                 "auto_code_test_mode": auto_code_test_mode
             }
-        # Ensure parent guild_config exists first
+        # Ensure parent guild_config exists first without overwriting existing values
         if guild_id:
-            try:
-                await self._run_db(
-                    lambda: self.supabase.table("guild_configs").upsert({"guild_id": guild_id, "guild_name": f"Guild {guild_id}"}).execute(),
-                    op_name="auto_upsert_guild",
-                )
-            except Exception as e:
-                logger.debug(f"Guild auto-upsert skipped for {guild_id}: {e}")
+            await self._ensure_guild_exists(guild_id)
         payload = {
             "channel_id": channel_id,
             "guild_id": guild_id or "dm",
@@ -219,15 +306,9 @@ class DatabaseHelper:
         """Set only the thinking_enabled flag on a channel profile, preserving all other settings."""
         if not self.supabase:
             return {"channel_id": channel_id, "thinking_enabled": enabled}
-        # Ensure guild exists
+        # Ensure guild exists without overwriting existing values
         if guild_id:
-            try:
-                await self._run_db(
-                    lambda: self.supabase.table("guild_configs").upsert({"guild_id": guild_id, "guild_name": f"Guild {guild_id}"}).execute(),
-                    op_name="auto_upsert_guild",
-                )
-            except Exception as e:
-                logger.debug(f"Guild auto-upsert skipped for {guild_id}: {e}")
+            await self._ensure_guild_exists(guild_id)
         # Fetch existing profile to preserve other fields
         existing = await self.get_channel_profile(channel_id) or {}
         if existing:
@@ -263,13 +344,7 @@ class DatabaseHelper:
             return {"channel_id": channel_id, "auto_code_test_mode": valid_mode}
 
         if guild_id:
-            try:
-                await self._run_db(
-                    lambda: self.supabase.table("guild_configs").upsert({"guild_id": guild_id, "guild_name": f"Guild {guild_id}"}).execute(),
-                    op_name="auto_upsert_guild",
-                )
-            except Exception as e:
-                logger.debug(f"Guild auto-upsert skipped for {guild_id}: {e}")
+            await self._ensure_guild_exists(guild_id)
 
         existing = await self.get_channel_profile(channel_id) or {}
         if existing:
@@ -295,8 +370,52 @@ class DatabaseHelper:
         )
         return res.data[0] if (res and res.data) else payload
 
+    async def set_channel_persona(
+        self, channel_id: str, guild_id: str, prompt: Optional[str]
+    ) -> Dict[str, Any]:
+        """Set or clear system_persona_prompt for a channel while preserving all other preferences."""
+        clean_prompt = prompt.strip() if isinstance(prompt, str) and prompt.strip() else None
+        if clean_prompt is None:
+            self._local_channel_personas.pop(channel_id, None)
+        else:
+            self._local_channel_personas[channel_id] = clean_prompt
+
+        if not self.supabase:
+            return {"channel_id": channel_id, "system_persona_prompt": clean_prompt, "_persisted": False}
+
+        if guild_id:
+            await self._ensure_guild_exists(guild_id)
+
+        existing = await self.get_channel_profile(channel_id) or {}
+        if existing:
+            res = await self._run_db(
+                lambda: self.supabase.table("channel_profiles")
+                    .update({"system_persona_prompt": clean_prompt})
+                    .eq("channel_id", channel_id)
+                    .execute(),
+                op_name="set_channel_persona",
+            )
+            return res.data[0] if (res and res.data) else {**existing, "system_persona_prompt": clean_prompt}
+
+        payload = {
+            "channel_id": channel_id,
+            "guild_id": guild_id or "dm",
+            "operating_mode": "hangout",
+            "system_persona_prompt": clean_prompt,
+            "temperature": 0.85,
+            "allow_code_exec": False,
+            "thinking_enabled": False,
+            "auto_code_test_mode": "off",
+        }
+        res = await self._run_db(
+            lambda: self.supabase.table("channel_profiles").upsert(payload).execute(),
+            op_name="set_channel_persona_upsert",
+        )
+        return res.data[0] if (res and res.data) else payload
+
     async def delete_channel_profile(self, channel_id: str) -> bool:
         """Deletes a channel-specific profile override so the channel inherits server defaults."""
+        self._local_channel_personas.pop(channel_id, None)
         if not self.supabase or not channel_id:
             return False
         try:
@@ -311,36 +430,94 @@ class DatabaseHelper:
 
     # Model Selection
     async def get_model_selection(self, channel_id: str) -> Optional[Dict[str, Any]]:
-        if not self.supabase or not channel_id:
+        if not channel_id:
             return None
-        res = await self._run_db(
-            lambda: self.supabase.table("model_selection").select("*").eq("channel_id", channel_id).execute(),
-            default=None,
-            degrade_on_error=True,
-            op_name="get_model_selection",
-        )
-        return res.data[0] if (res and res.data) else None
+        row: Optional[Dict[str, Any]] = None
+        if self.supabase:
+            res = await self._run_db(
+                lambda: self.supabase.table("model_selection").select("*").eq("channel_id", channel_id).execute(),
+                default=None,
+                degrade_on_error=True,
+                op_name="get_model_selection",
+            )
+            row = dict(res.data[0]) if (res and res.data) else None
+        local_ep = self._local_channel_endpoints.get(channel_id)
+        if row is not None:
+            if not row.get("endpoint_url") and local_ep:
+                row["endpoint_url"] = local_ep
+            return row
+        return None
 
     async def upsert_model_selection(
-        self, channel_id: str, tier: int, provider: str, model_name: str, updated_by: str = ""
+        self,
+        channel_id: str,
+        tier: int,
+        provider: str,
+        model_name: str,
+        updated_by: str = "",
+        endpoint_url: Optional[str] = None,
+        clear_endpoint: bool = False,
     ) -> Dict[str, Any]:
+        if clear_endpoint:
+            self._local_channel_endpoints.pop(channel_id, None)
+        elif endpoint_url:
+            self._local_channel_endpoints[channel_id] = endpoint_url
+
         if not self.supabase:
-            return {"channel_id": channel_id, "tier": tier, "provider": provider, "model_name": model_name}
-        payload = {
+            out: Dict[str, Any] = {
+                "channel_id": channel_id,
+                "tier": tier,
+                "provider": provider,
+                "model_name": model_name,
+                "updated_by": updated_by,
+            }
+            if endpoint_url:
+                out["endpoint_url"] = endpoint_url
+            out["_endpoint_persisted"] = False
+            return out
+
+        existing = await self.get_model_selection(channel_id) or {}
+        effective_endpoint = (
+            None if clear_endpoint
+            else (endpoint_url if endpoint_url is not None else existing.get("endpoint_url"))
+        )
+        payload: Dict[str, Any] = {
             "channel_id": channel_id,
             "tier": tier,
             "provider": provider,
             "model_name": model_name,
-            "updated_by": updated_by
+            "updated_by": updated_by,
         }
-        res = await self._run_db(
-            lambda: self.supabase.table("model_selection").upsert(payload).execute(),
-            op_name="upsert_model_selection",
-        )
-        return res.data[0] if (res and res.data) else payload
+        include_endpoint = clear_endpoint or endpoint_url is not None or (existing.get("endpoint_url") is not None)
+        if include_endpoint:
+            payload["endpoint_url"] = effective_endpoint
+
+        try:
+            res = await self._run_db(
+                lambda: self.supabase.table("model_selection").upsert(payload).execute(),
+                op_name="upsert_model_selection",
+            )
+            row = dict(res.data[0]) if (res and res.data) else dict(payload)
+            row["_endpoint_persisted"] = True
+            return row
+        except Exception as exc:
+            if include_endpoint and _is_missing_column_error(exc):
+                logger.warning("model_selection.endpoint_url missing (run migration 007); caching in memory.")
+                payload.pop("endpoint_url", None)
+                res = await self._run_db(
+                    lambda: self.supabase.table("model_selection").upsert(payload).execute(),
+                    op_name="upsert_model_selection_compat",
+                )
+                row = dict(res.data[0]) if (res and res.data) else dict(payload)
+                if effective_endpoint:
+                    row["endpoint_url"] = effective_endpoint
+                row["_endpoint_persisted"] = False
+                return row
+            raise
 
     async def delete_model_selection(self, channel_id: str) -> bool:
         """Deletes a channel-specific model selection override so the channel inherits server defaults."""
+        self._local_channel_endpoints.pop(channel_id, None)
         if not self.supabase or not channel_id:
             return False
         try:
@@ -352,6 +529,27 @@ class DatabaseHelper:
         except Exception as e:
             logger.warning(f"Failed to delete model selection for {channel_id}: {e}")
             return False
+
+    async def resolve_tier3_endpoint(
+        self, channel_id: Optional[str], guild_id: Optional[str]
+    ) -> tuple[str, str]:
+        """Resolve effective Tier-3 endpoint URL: channel override -> server default -> .env."""
+        if channel_id:
+            sel = await self.get_model_selection(channel_id)
+            if sel and sel.get("endpoint_url"):
+                return str(sel["endpoint_url"]).rstrip("/"), "channel"
+            if channel_id in self._local_channel_endpoints:
+                return self._local_channel_endpoints[channel_id].rstrip("/"), "channel"
+        if guild_id and guild_id != "dm":
+            gcfg = await self.get_guild_config(guild_id)
+            if gcfg and gcfg.get("default_endpoint_url"):
+                return str(gcfg["default_endpoint_url"]).rstrip("/"), "server"
+            if guild_id in self._local_guild_endpoints:
+                return self._local_guild_endpoints[guild_id].rstrip("/"), "server"
+        env_url = (getattr(settings, "KAGGLE_TUNNEL_URL", "") or "").strip().rstrip("/")
+        if env_url:
+            return env_url, "env"
+        return "", "none"
 
     # -------------------------------------------------------------------------
     # User Memories (L2 Semantic Vector Store)
@@ -396,12 +594,42 @@ class DatabaseHelper:
                 ).execute(),
                 op_name="match_user_memories",
             )
-            if rpc_res and rpc_res.data:
-                return rpc_res.data
+            # When the vector RPC succeeds cleanly, honor an empty match instead of
+            # dumping unrelated recent memories into every turn.
+            if rpc_res is not None:
+                return rpc_res.data or []
         except Exception as rpc_err:
             logger.info(f"match_user_memories RPC fallback for user {user_id}: {rpc_err}")
-        # Graceful fallback to recency query
+        # Graceful fallback to recency query only when RPC failed/unavailable
         return await self.get_user_memories(user_id, limit=limit)
+
+    async def delete_user_memory(self, user_id: str, memory_id_or_prefix: str) -> tuple[bool, Optional[str], str]:
+        """Delete a single episodic memory strictly owned by user_id (exact UUID or >=6 char prefix)."""
+        if not self.supabase:
+            return False, None, "Database is not configured."
+        target = (memory_id_or_prefix or "").strip().lower()
+        if len(target) < 6:
+            return False, None, "Please provide at least the first 6 characters of the memory ID."
+        rows = await self.get_user_memories(user_id, limit=100)
+        matches = [
+            r for r in rows
+            if str(r.get("memory_id", "")).lower() == target
+            or str(r.get("memory_id", "")).lower().startswith(target)
+        ]
+        if not matches:
+            return False, None, "No matching memory found for your user ID."
+        if len(matches) > 1:
+            return False, None, f"Prefix '{target}' matched {len(matches)} memories; please provide more characters."
+        matched_id = str(matches[0]["memory_id"])
+        await self._run_db(
+            lambda: self.supabase.table("user_memories")
+                .delete()
+                .eq("user_id", user_id)
+                .eq("memory_id", matched_id)
+                .execute(),
+            op_name="delete_user_memory",
+        )
+        return True, matched_id, "Memory deleted."
 
     async def reinforce_memory(self, memory_id: str) -> None:
         """

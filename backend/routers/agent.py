@@ -12,6 +12,7 @@ from backend.agent.rollout import feature_enabled
 from backend.config import settings
 from backend.tools.registry import tool_registry
 from backend.mcp_client.manager import mcp_manager
+from backend.search.quota import serper_quota
 
 logger = logging.getLogger("zauq.routers.agent")
 
@@ -36,6 +37,9 @@ async def get_agent_status(channel_id: Optional[str] = None, guild_id: Optional[
         "max_tool_steps": min(max(0,settings.AGENT_MAX_TOOL_STEPS),8),
         "deep_max_tool_steps": min(max(0,settings.AGENT_DEEP_MAX_TOOL_STEPS),8),
         "web_search_provider": settings.WEB_SEARCH_PROVIDER,
+        "auto_search_mode": settings.AUTO_SEARCH_MODE,
+        "native_arxiv_enabled": settings.SEARCH_ENABLE_NATIVE_ARXIV,
+        "serper_quota": serper_quota.snapshot(),
         "auto_code_test_default": settings.AUTO_CODE_TEST_DEFAULT,
         'auto_code_test_mode':(profile or {}).get('auto_code_test_mode',settings.AUTO_CODE_TEST_DEFAULT),
         "auto_code_repair_attempts": settings.AUTO_CODE_REPAIR_ATTEMPTS,

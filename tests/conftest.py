@@ -9,7 +9,8 @@ os.environ['ZAUQ_ENV_FILE'] = '/dev/null'
 os.environ['DEVELOPMENT_MODE'] = 'true'
 for key in ('GEMINI_API_KEY','ANTHROPIC_API_KEY','QWEN_API_KEY','DEEPSEEK_API_KEY',
             'SERPER_API_KEY','DO_MODEL_ACCESS_KEY','SUPABASE_URL','SUPABASE_KEY',
-            'DISCORD_BOT_TOKEN','INTERNAL_API_KEY','KAGGLE_TUNNEL_URL'):
+            'DISCORD_BOT_TOKEN','INTERNAL_API_KEY','KAGGLE_TUNNEL_URL','KAGGLE_API_KEY',
+            'JINA_API_KEY'):
     os.environ[key] = ''
 
 
@@ -17,6 +18,9 @@ for key in ('GEMINI_API_KEY','ANTHROPIC_API_KEY','QWEN_API_KEY','DEEPSEEK_API_KE
 def isolate_external_services(monkeypatch):
     from backend.memory.db import db_helper
     monkeypatch.setattr(db_helper, 'supabase', None)
+    db_helper._local_channel_endpoints.clear()
+    db_helper._local_guild_endpoints.clear()
+    db_helper._local_channel_personas.clear()
     original_connect = socket.socket.connect
     original_connect_ex = socket.socket.connect_ex
 
