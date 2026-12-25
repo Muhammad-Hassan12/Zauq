@@ -1,10 +1,11 @@
 -- Idempotent reconciliation migration aligning upgraded v3/v4 databases with schema.sql.
 -- Safe to run repeatedly on minimal migration test schemas (guards optional v3 tables).
 
--- 1. Consistent timestamps on core config tables
+-- 1. Consistent timestamps on core config and telemetry tables
 ALTER TABLE guild_configs    ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE channel_profiles ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 ALTER TABLE model_selection  ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
+ALTER TABLE request_logs     ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
 -- 2. Reconcile scheduled_reminders in-flight lock + stale-lease timestamp
 DO $$
