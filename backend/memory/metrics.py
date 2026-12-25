@@ -67,12 +67,18 @@ async def log_request_metric(
     Logs an API request metric with Phase 11 observability telemetry.
     Note: Full user prompts and tool secrets are never recorded.
     """
-    if estimated_provider_cost is None and (input_tokens or output_tokens):
+    if estimated_provider_cost is None and input_tokens is not None and output_tokens is not None:
         estimated_provider_cost = estimate_provider_cost(provider, model_name, input_tokens, output_tokens)
 
     if provider_usage:
-        costs = [estimate_provider_cost(r['provider'],r['model'],r['input_tokens'],r['output_tokens']) if not r.get('cache_read_input_tokens') and not r.get('cache_creation_input_tokens') else None for r in provider_usage]
-        estimated_provider_cost = sum(costs) if all(c is not None for c in costs) else None
+        costs = [
+            estimate_provider_cost(r.get('provider'), r.get('model'), r.get('input_tokens'), r.get('output_tokens'))
+            if (r.get('provider') and r.get('model') and not r.get('cache_read_input_tokens') and not r.get('cache_creation_input_tokens'))
+            else None
+            for r in provider_usage
+            if isinstance(r, dict)
+        ]
+        estimated_provider_cost = sum(costs) if (costs and all(c is not None for c in costs)) else None
     entry = {
         "guild_id": guild_id or "dm",
         "channel_id": channel_id,
@@ -104,19 +110,22 @@ async def log_request_metric(
         IN_MEMORY_LOGS.pop(0)
 
     if db_helper.supabase:
-        client_id = id(db_helper.supabase)
+        is_legacy = getattr(db_helper.supabase, "_zauq_legacy_metrics_schema", False) is True
         payload = {key: value for key, value in entry.items() if key not in ('timestamp', 'estimated_provider_cost')}
         payload['estimated_cost_usd'] = estimated_provider_cost
         base_payload = {k: payload[k] for k in _V3_METRIC_COLUMNS if k in payload}
         try:
-            target_payload = base_payload if client_id in _LEGACY_SCHEMA_CLIENTS else payload
+            target_payload = base_payload if is_legacy else payload
             await db_helper._run_db(
                 lambda: db_helper.supabase.table("request_logs").insert(target_payload).execute(),
                 op_name="log_request_metric",
             )
         except Exception as e:
-            if "PGRST204" in str(e) and client_id not in _LEGACY_SCHEMA_CLIENTS:
-                _LEGACY_SCHEMA_CLIENTS.add(client_id)
+            if "PGRST204" in str(e) and not is_legacy:
+                try:
+                    setattr(db_helper.supabase, "_zauq_legacy_metrics_schema", True)
+                except Exception:
+                    pass
                 logger.info(
                     "Supabase request_logs missing v4 telemetry columns (005_v4_metrics.sql pending); "
                     "falling back to base v3 metric columns."

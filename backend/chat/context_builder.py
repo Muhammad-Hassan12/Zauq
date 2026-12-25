@@ -1,6 +1,8 @@
 from __future__ import annotations
+import asyncio
 import base64
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -65,10 +67,30 @@ class ChatContext:
 class ChatContextBuilder:
     """Builds full context for chat requests."""
 
+    @staticmethod
+    def _extract_text(content: Any) -> str:
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content)
+        return "" if content is None else str(content)
+
+    @staticmethod
+    def _clean_name(value: Any, max_len: int = 64) -> str:
+        raw = str(value or "")
+        cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", raw).strip()
+        return cleaned[:max_len]
+
     async def build(self, req: Any) -> ChatContext:
         """Constructs full prompt persona, model choice, attachments and messages."""
-        channel_profile = await db_helper.get_channel_profile(req.channel_id)
-        guild_config = await db_helper.get_guild_config(req.guild_id) if req.guild_id else None
+        async def _get_guild():
+            return await db_helper.get_guild_config(req.guild_id) if req.guild_id else None
+
+        channel_profile, guild_config, model_sel = await asyncio.gather(
+            db_helper.get_channel_profile(req.channel_id),
+            _get_guild(),
+            db_helper.get_model_selection(req.channel_id),
+        )
 
         mode = req.mode_override
         if not mode and channel_profile:
@@ -104,12 +126,15 @@ class ChatContextBuilder:
                 "before providing your final response to verify its correctness."
             )
 
-        # Clone working messages
+        # Clone working messages and normalize content safely
         working_messages = [dict(m) for m in req.messages]
+        last_user_query = next(
+            (self._extract_text(m.get("content", "")) for m in reversed(working_messages) if m.get("role") == "user"),
+            "",
+        )
 
         # 2. Inject User Memories (L2 Semantic Vector Memory)
         if req.user_id:
-            last_user_query = next((m.get("content", "") for m in reversed(working_messages) if m.get("role") == "user"), "")
             if last_user_query:
                 memories = await get_relevant_user_memories(
                     user_id=req.user_id,
@@ -122,22 +147,25 @@ class ChatContextBuilder:
             if memories:
                 memory_lines = []
                 for m in memories:
-                    category = m.get("category", "general").upper()
+                    category = self._clean_name(m.get("category", "general"), 40).upper()
                     if category.startswith("CONTRADICTION:"):
                         category = f"⚠️ UPDATED {category[14:]}"
-                    memory_lines.append(f"- [{category}]: {m['fact_content']}")
+                    fact_txt = str(m.get("fact_content", ""))[:500]
+                    memory_lines.append(f"- [{category}]: {fact_txt}")
                 memory_text = "\n".join(memory_lines)
-                persona += f"\n\n[Known User Facts for @{req.user_name or req.user_id}]:\n{memory_text}"
+                safe_user_label = self._clean_name(req.user_name or req.user_id)
+                persona += f"\n\n[Known User Facts for @{safe_user_label}]:\n{wrap_untrusted_content('User Episodic Memory', memory_text)}"
 
         # 2.5 Inject Discord Conversation Context (always present when user/participant metadata exists)
         participants = getattr(req, "participants", None) or []
-        display_name = getattr(req, "user_display_name", None) or req.user_name
-        if req.user_id or req.user_name or display_name or participants:
+        safe_uname = self._clean_name(req.user_name)
+        safe_display = self._clean_name(getattr(req, "user_display_name", None) or req.user_name)
+        if req.user_id or safe_uname or safe_display or participants:
             speaker_bits = []
-            if req.user_name:
-                speaker_bits.append(f"@{req.user_name}")
-            if display_name and display_name != req.user_name:
-                speaker_bits.append(f"display name: {display_name}")
+            if safe_uname:
+                speaker_bits.append(f"@{safe_uname}")
+            if safe_display and safe_display != safe_uname:
+                speaker_bits.append(f"display name: {safe_display}")
             if req.user_id:
                 speaker_bits.append(f"mention: <@{req.user_id}>")
             ctx_lines = [
@@ -147,8 +175,8 @@ class ChatContextBuilder:
             seen_ids = {str(req.user_id)} if req.user_id else set()
             for p in participants[:20]:
                 pid = str(getattr(p, "user_id", None) or (p.get("user_id") if isinstance(p, dict) else "") or "")
-                uname = getattr(p, "username", None) or (p.get("username") if isinstance(p, dict) else "") or ""
-                dname = getattr(p, "display_name", None) or (p.get("display_name") if isinstance(p, dict) else "") or uname
+                uname = self._clean_name(getattr(p, "username", None) or (p.get("username") if isinstance(p, dict) else "") or "")
+                dname = self._clean_name(getattr(p, "display_name", None) or (p.get("display_name") if isinstance(p, dict) else "") or uname)
                 if pid and pid in seen_ids:
                     continue
                 if pid:
@@ -167,19 +195,17 @@ class ChatContextBuilder:
             persona += "\n\n[DISCORD CONVERSATION CONTEXT]:\n" + "\n".join(ctx_lines)
 
         # 3. Inject RAG Server/Global Lore (L3 Memory — works in guilds AND DMs via 'global')
-        last_user_query = next((m.get("content", "") for m in reversed(working_messages) if m.get("role") == "user"), "")
         if last_user_query:
             try:
                 from backend.memory.rag import get_lore_context_prompt
-                lore_scope = req.guild_id or "global"
+                lore_scope = req.guild_id if (req.guild_id and req.guild_id != "dm") else "global"
                 lore_prompt = await get_lore_context_prompt(lore_scope, last_user_query)
                 if lore_prompt:
-                    persona += lore_prompt
+                    persona += "\n\n" + wrap_untrusted_content("Server Lore", lore_prompt.strip())
             except Exception as lore_err:
                 logger.warning(f"Error fetching lore prompt: {lore_err}")
 
         # 4. Determine Model Selection: Channel Override -> Community Default -> System Fallback
-        model_sel = await db_helper.get_model_selection(req.channel_id)
         if model_sel and model_sel.get("provider"):
             provider = model_sel.get("provider", "gemini")
             model_name = model_sel.get("model_name", "gemini-2.5-flash")
@@ -193,17 +219,27 @@ class ChatContextBuilder:
         endpoint_url = ""
         endpoint_scope = "none"
         if provider == "kaggle":
-            endpoint_url, endpoint_scope = await db_helper.resolve_tier3_endpoint(req.channel_id, req.guild_id)
+            if model_sel and model_sel.get("endpoint_url"):
+                endpoint_url = str(model_sel["endpoint_url"]).strip().rstrip("/")
+                endpoint_scope = "channel"
+            elif guild_config and guild_config.get("default_endpoint_url"):
+                endpoint_url = str(guild_config["default_endpoint_url"]).strip().rstrip("/")
+                endpoint_scope = "server"
+            else:
+                endpoint_url, endpoint_scope = await db_helper.resolve_tier3_endpoint(req.channel_id, req.guild_id)
 
-        # 5. Process attached files / images / audio voice notes
+        # 5. Process attached files / images / audio voice notes (offloaded from event loop)
         media_parts: List[Dict[str, str]] = []
         if req.attachments and working_messages:
             attached_text_blocks = []
             for att in req.attachments:
                 if att.bytes_b64:
                     try:
-                        raw_bytes = base64.b64decode(att.bytes_b64)
-                        parsed = parse_attachment(raw_bytes, att.filename, att.content_type or "")
+                        raw_bytes = await asyncio.to_thread(base64.b64decode, att.bytes_b64)
+                        parsed = await asyncio.wait_for(
+                            asyncio.to_thread(parse_attachment, raw_bytes, att.filename, att.content_type or ""),
+                            timeout=10.0,
+                        )
                         if parsed["type"] in ["image", "audio"]:
                             media_parts.append(parsed)
                         else:
@@ -211,11 +247,12 @@ class ChatContextBuilder:
                                 "\n\n" + wrap_untrusted_content(f"Attached Document: {att.filename}", sanitize_secrets(parsed["content"]))
                             )
                     except Exception as parse_err:
-                        logger.warning(f"Failed to parse attachment {att.filename}: {parse_err}")
+                        logger.warning(f"Failed to parse attachment {att.filename}: {type(parse_err).__name__}")
 
             if attached_text_blocks:
                 target_user_msg = next((m for m in reversed(working_messages) if m.get("role") == "user"), working_messages[-1])
-                target_user_msg["content"] += "".join(attached_text_blocks)
+                base_text = self._extract_text(target_user_msg.get("content", ""))
+                target_user_msg["content"] = base_text + "".join(attached_text_blocks)
 
         # 6. Determine Search Need (legacy mode runs sync heuristic here;
         # smart/strict/off modes are decided asynchronously by search gate in orchestrator)

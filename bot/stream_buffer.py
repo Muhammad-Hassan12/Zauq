@@ -1,63 +1,101 @@
 import re
-import discord
 from typing import List
+
 
 def split_message_chunks(text: str, max_length: int = 1900) -> List[str]:
     """
-    Splits long text into clean chunks for Discord messages (< 1900 chars).
-    Intelligently splits at line breaks and code block boundaries to prevent
-    broken Markdown formatting.
+    Splits long text into clean chunks for Discord messages (guaranteed len <= max_length).
+    Preserves fenced code block boundaries cleanly and always splits oversized single lines.
     """
     if not text:
         return ["*No output generated.*"]
 
+    if max_length < 20:
+        return [text[i:i + max_length] for i in range(0, len(text), max_length)]
+
     if len(text) <= max_length:
         return [text]
 
-    chunks = []
+    chunks: List[str] = []
     current_chunk = ""
-    lines = text.split("\n")
     in_code_block = False
     code_block_lang = ""
 
-    for line in lines:
-        # Track code block state
-        if line.startswith("```"):
-            if in_code_block:
+    def _close_reserve() -> int:
+        return 4 if in_code_block else 0  # len("\n```")
+
+    def _open_fence() -> str:
+        return f"```{code_block_lang}\n" if in_code_block else ""
+
+    def _flush() -> None:
+        nonlocal current_chunk
+        if current_chunk:
+            chunk = current_chunk + ("\n```" if in_code_block else "")
+            chunks.append(chunk[:max_length])
+            current_chunk = ""
+
+    for line in text.split("\n"):
+        is_fence_line = line.startswith("```")
+
+        if is_fence_line:
+            if not in_code_block:
+                # Opening fence: make sure opening fence + newline + future closing fits
+                if current_chunk and len(current_chunk) + 1 + len(line) > max_length:
+                    _flush()
+                lang = line[3:].strip()
+                if len(line) > max_length:
+                    line = line[:max_length]
+                current_chunk = f"{current_chunk}\n{line}" if current_chunk else line
+                in_code_block = True
+                code_block_lang = lang
+            else:
+                # Closing fence: append to current chunk if it fits, otherwise flush and emit closing
+                if current_chunk and len(current_chunk) + 1 + len(line) <= max_length:
+                    current_chunk += "\n" + line
+                else:
+                    if current_chunk:
+                        chunks.append((current_chunk + "\n```")[:max_length])
+                        current_chunk = ""
+                    else:
+                        chunks.append(line[:max_length])
                 in_code_block = False
                 code_block_lang = ""
-            else:
-                in_code_block = True
-                code_block_lang = line[3:].strip()
+            continue
 
-        # Check if adding this line exceeds max_length
-        if len(current_chunk) + len(line) + 1 > max_length:
-            if current_chunk:
-                # If inside a code block, close it at the end of this chunk
-                if in_code_block:
-                    current_chunk += "\n```"
-                chunks.append(current_chunk)
+        # Regular content line
+        reserve = _close_reserve()
+        prefix_if_new = _open_fence()
+        sep_len = 1 if current_chunk else 0
 
-                # Start new chunk and re-open code block if needed
-                if in_code_block:
-                    current_chunk = f"```{code_block_lang}\n" + line
-                else:
-                    current_chunk = line
-            else:
-                # Fallback for a single line longer than max_length
-                sub_chunks = [line[i:i+max_length] for i in range(0, len(line), max_length)]
-                chunks.extend(sub_chunks[:-1])
-                current_chunk = sub_chunks[-1]
+        if len(current_chunk) + sep_len + len(line) + reserve <= max_length:
+            current_chunk = f"{current_chunk}\n{line}" if current_chunk else line
+            continue
+
+        # Line does not fit in current_chunk; flush existing content first
+        if current_chunk:
+            _flush()
+            current_chunk = prefix_if_new.rstrip("\n") if in_code_block else ""
+
+        # Now try placing the line cleanly into the fresh chunk
+        fresh_prefix = _open_fence()
+        if len(fresh_prefix) + len(line) + reserve <= max_length:
+            current_chunk = (fresh_prefix + line) if in_code_block else line
         else:
-            if current_chunk:
-                current_chunk += "\n" + line
-            else:
-                current_chunk = line
+            # Oversized single line: slice strictly to fit within max_length including fence overhead
+            available = max(1, max_length - len(fresh_prefix) - reserve)
+            pieces = [line[i:i + available] for i in range(0, len(line), available)]
+            for piece in pieces[:-1]:
+                chunk = (fresh_prefix + piece + ("\n```" if in_code_block else ""))
+                chunks.append(chunk[:max_length])
+            current_chunk = (fresh_prefix + pieces[-1]) if in_code_block else pieces[-1]
 
     if current_chunk:
-        chunks.append(current_chunk)
+        if in_code_block and len(current_chunk) + 4 <= max_length:
+            current_chunk += "\n```"
+        chunks.append(current_chunk[:max_length])
 
-    return chunks
+    return chunks or ["*No output generated.*"]
+
 
 def compress_assistant_history(text: str, max_chars: int = 350) -> str:
     """
@@ -74,14 +112,10 @@ def compress_assistant_history(text: str, max_chars: int = 350) -> str:
         line_count = len(code_body.strip().split("\n"))
         return f"\n[Provided {lang} snippet (~{line_count} lines)]\n"
 
-    # Match fenced code blocks ```lang\ncode\n```
     pattern = r"```([a-zA-Z0-9_\-\+]*)\n(.*?)```"
     compressed = re.sub(pattern, replace_code_block, text, flags=re.DOTALL)
-
-    # Clean up multiple newlines
     compressed = re.sub(r"\n{3,}", "\n\n", compressed).strip()
 
-    # Truncate remaining text to max_chars if longer, preserving word boundary
     if len(compressed) > max_chars:
         trimmed = compressed[:max_chars]
         last_space = trimmed.rfind(" ")

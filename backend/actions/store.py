@@ -141,13 +141,23 @@ class SupabaseActionStore(ActionStore):
                 values[key] = datetime.fromisoformat(values[key]).timestamp()
         return PendingAction.model_validate(values)
 
+    @staticmethod
+    def _is_valid_uuid(value: str) -> bool:
+        import uuid
+        try:
+            uuid.UUID(str(value))
+            return True
+        except (ValueError, TypeError, AttributeError):
+            return False
+
     async def create(self, action):
         if not is_supabase_connected():
             await self._fallback.cleanup_expired()
+            created = await self._fallback.create(action)
             self._local_ids[action.action_id] = None
             if len(self._local_ids) > 2000:
                 self._local_ids.pop(next(iter(self._local_ids)))
-            return await self._fallback.create(action)
+            return created
         client = self._client()
         payload = action.model_dump()
         for key in ('created_at','expires_at'):
@@ -163,7 +173,13 @@ class SupabaseActionStore(ActionStore):
         if action_id in self._local_ids:
             return await self._fallback.get(action_id)
         client = self._client()
-        response = await asyncio.to_thread(lambda: client.table('pending_actions').select('*').eq('action_id',action_id).limit(1).execute())
+        try:
+            response = await asyncio.to_thread(lambda: client.table('pending_actions').select('*').eq('action_id',action_id).limit(1).execute())
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "22p02" in msg or "invalid input syntax for type uuid" in msg:
+                return None
+            raise
         if not response.data:
             return None
         action = self._action(response.data[0])
@@ -187,13 +203,23 @@ class SupabaseActionStore(ActionStore):
             if status in ('approved','executed','denied'):
                 query=query.gt('expires_at',self._iso(time.time()))
             return query.execute()
-        response=await asyncio.to_thread(claim)
+        try:
+            response=await asyncio.to_thread(claim)
+        except Exception as exc:
+            msg = str(exc).lower()
+            if "22p02" in msg or "invalid input syntax for type uuid" in msg:
+                return None
+            raise
         if len(response.data or []) != 1:
             return None
         return self._action(response.data[0])
 
     async def cleanup_expired(self):
         count=await self._fallback.cleanup_expired()
+        if isinstance(self._fallback, InMemoryActionStore):
+            live_ids = set(self._fallback._actions.keys())
+            for stale_id in [k for k in self._local_ids if k not in live_ids]:
+                self._local_ids.pop(stale_id, None)
         if is_supabase_connected():
             client=self._client()
             response=await asyncio.to_thread(lambda: client.table('pending_actions').update({'status':'expired'}).in_('status',['pending','approved']).lte('expires_at',self._iso(time.time())).execute())

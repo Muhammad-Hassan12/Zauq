@@ -7,12 +7,13 @@ Provides endpoints for:
 """
 
 import logging
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from typing import Optional, Literal, Dict, Any
 
 from backend.sandbox.code_runner import execute_code, get_sandbox_status
 from backend.memory.db import db_helper
+from backend.middleware.admin_auth import require_admin_token
 from backend.sandbox.policy import execution_permission
 
 logger = logging.getLogger("zauq.sandbox")
@@ -40,7 +41,7 @@ async def sandbox_status() -> Dict[str, Any]:
     return await get_sandbox_status()
 
 
-@router.post("/auto_mode")
+@router.post("/auto_mode", dependencies=[Depends(require_admin_token)])
 async def update_auto_code_test_mode(req: AutoModeRequest) -> Dict[str, Any]:
     """Configures automatic code testing mode ('off', 'auto', 'always') for a channel."""
     try:
@@ -67,14 +68,22 @@ async def run_code(req: CodeExecRequest):
     # Do not implicitly override false permission merely because channel is in Dev Mode
     if not req.channel_id:
         raise HTTPException(status_code=403, detail='A configured channel context is required for execution.')
-    if req.channel_id:
-        channel_profile = await db_helper.get_channel_profile(req.channel_id)
-        guild_config = await db_helper.get_guild_config(req.guild_id) if req.guild_id else None
-        if not execution_permission(channel_profile, (guild_config or {}).get('default_mode', 'hangout')):
-            raise HTTPException(
-                status_code=403,
-                detail="Code execution is disabled for this channel. Enable allow_code_exec to run code.",
-            )
+    channel_profile = await db_helper.get_channel_profile(req.channel_id)
+    if channel_profile and req.guild_id and channel_profile.get("guild_id"):
+        if str(channel_profile["guild_id"]) != str(req.guild_id):
+            raise HTTPException(status_code=403, detail="Channel does not belong to the specified guild.")
+    effective_guild_id = channel_profile.get("guild_id") if (channel_profile and channel_profile.get("guild_id")) else req.guild_id
+    # Only consult guild default_mode when a channel profile exists (prevents spoofing an unconfigured channel onto another guild's dev default)
+    guild_config = (
+        await db_helper.get_guild_config(effective_guild_id)
+        if (channel_profile and effective_guild_id and effective_guild_id != "dm")
+        else None
+    )
+    if not execution_permission(channel_profile, (guild_config or {}).get('default_mode', 'hangout')):
+        raise HTTPException(
+            status_code=403,
+            detail="Code execution is disabled for this channel. Enable allow_code_exec to run code.",
+        )
 
     try:
         result = await execute_code(

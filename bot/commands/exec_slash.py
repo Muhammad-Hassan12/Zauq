@@ -7,7 +7,7 @@ from discord import app_commands
 from discord.ext import commands
 from typing import Optional, Tuple
 from backend.config import settings
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 def extract_code_and_lang(text: str) -> Tuple[str, str]:
     """
@@ -56,7 +56,7 @@ async def execute_and_send_result(
         async with api_client(timeout=15.0) as client:
             res = await client.post(f"{BACKEND_URL}/api/sandbox/exec", json=payload)
             if res.status_code != 200:
-                await interaction.followup.send(f"⚠️ Sandbox Error ({res.status_code}): {res.text}")
+                await interaction.followup.send(f"⚠️ Sandbox Error ({res.status_code}): {format_backend_error(res)}")
                 return
 
             data = res.json()
@@ -72,18 +72,21 @@ async def execute_and_send_result(
                 color=color
             )
 
-            # Code Preview (First 5 lines)
+            # Code Preview (First 6 lines, capped for Discord's 1024-char embed field limit)
             code_lines = code.splitlines()
             preview = "\n".join(code_lines[:6])
             if len(code_lines) > 6:
                 preview += f"\n... ({len(code_lines) - 6} more lines)"
+            preview = preview.replace("```", "'''")
+            if len(preview) > 980:
+                preview = preview[:980] + "\n... [Truncated]"
             embed.add_field(name="Input Code", value=f"```{language}\n{preview}\n```", inline=False)
 
             if stdout:
-                output_text = stdout[:1000] + ("\n... [Truncated]" if len(stdout) > 1000 else "")
+                output_text = stdout.replace("```", "'''")[:980] + ("\n... [Truncated]" if len(stdout) > 980 else "")
                 embed.add_field(name="Output (stdout)", value=f"```\n{output_text}\n```", inline=False)
             if stderr:
-                err_text = stderr[:1000] + ("\n... [Truncated]" if len(stderr) > 1000 else "")
+                err_text = stderr.replace("```", "'''")[:980] + ("\n... [Truncated]" if len(stderr) > 980 else "")
                 embed.add_field(name="Errors (stderr)", value=f"```\n{err_text}\n```", inline=False)
             if not stdout and not stderr:
                 embed.add_field(name="Status", value="Completed with zero output.", inline=False)
@@ -176,7 +179,11 @@ class ExecSlash(commands.Cog):
                 await interaction.followup.send("⚠️ File too large. Maximum script size is 50KB.")
                 return
 
-            file_bytes = await file.read()
+            try:
+                file_bytes = await file.read()
+            except Exception as e:
+                await interaction.followup.send(f"⚠️ Could not read attached file: {e}")
+                return
             code_str = file_bytes.decode("utf-8", errors="replace")
             await execute_and_send_result(interaction, code_str, lang, str(interaction.channel_id))
             return
@@ -214,7 +221,7 @@ class ExecSlash(commands.Cog):
             async with api_client(timeout=10.0) as client:
                 res = await client.get(f"{BACKEND_URL}/api/sandbox/status")
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Error fetching sandbox status: {res.text}")
+                    await interaction.followup.send(f"⚠️ Error fetching sandbox status: {format_backend_error(res)}")
                     return
                 data = res.json()
                 docker_ok = data.get("docker_available", False)
@@ -228,7 +235,7 @@ class ExecSlash(commands.Cog):
                 embed.add_field(name="Max Repair Attempts", value=str(data.get("auto_code_repair_attempts", 1)), inline=True)
                 images = ", ".join(f"`{img}`" for img in data.get("allowed_images", []))
                 embed.add_field(name="Allowed Containers", value=images or "None", inline=False)
-                sec = data.get("security", {})
+                sec = data.get("security") or {}
                 embed.set_footer(text=f"Network: {sec.get('network')} • RAM: {sec.get('memory')} • CPUs: {sec.get('cpus')} • Cap-drop: {sec.get('cap_drop')}")
                 await interaction.followup.send(embed=embed)
         except Exception as e:
@@ -254,10 +261,10 @@ class ExecSlash(commands.Cog):
             "auto_mode": mode.value
         }
         try:
-            async with api_client(timeout=10.0) as client:
+            async with api_client(timeout=10.0, admin=True) as client:
                 res = await client.post(f"{BACKEND_URL}/api/sandbox/auto_mode", json=payload)
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Error setting auto mode: {res.text}")
+                    await interaction.followup.send(f"⚠️ Error setting auto mode: {format_backend_error(res)}")
                     return
                 await interaction.followup.send(f"✅ Sandbox auto-code-test mode set to **{mode.name}** for this channel.")
         except Exception as e:

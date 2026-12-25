@@ -27,8 +27,12 @@ class MCPSlash(commands.Cog):
         await interaction.response.defer(ephemeral=True)
 
         try:
+            gid = getattr(interaction, "guild_id", None)
             async with api_client(timeout=5.0) as client:
-                res = await client.get(f"{BACKEND_URL}/api/mcp/status")
+                if gid:
+                    res = await client.get(f"{BACKEND_URL}/api/mcp/status", params={"guild_id": str(gid)})
+                else:
+                    res = await client.get(f"{BACKEND_URL}/api/mcp/status")
             if res.status_code != 200:
                 await interaction.followup.send(
                     f"⚠️ Failed to fetch MCP status: Backend returned HTTP {res.status_code}",

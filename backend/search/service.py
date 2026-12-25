@@ -304,13 +304,17 @@ def extract_evidence_excerpt(text: str, query: str, max_chars: int = 5000) -> st
     accumulated_len = 0
     for score, idx, p in top_picks:
         if score > 0 or len(selected_indices) < 2:
-            if accumulated_len + len(p) <= max_chars:
+            sep = 2 if selected_indices else 0
+            if accumulated_len + sep + len(p) <= max_chars:
                 selected_indices.add(idx)
-                accumulated_len += len(p)
+                accumulated_len += sep + len(p)
             else:
                 if accumulated_len < min(1000, max_chars // 2):
                     selected_indices.add(idx)
-                break
+                    accumulated_len += sep + len(p)
+                if max_chars - accumulated_len < 200:
+                    break
+                continue
 
     if not selected_indices:
         selected_indices = set(range(min(3, len(clean_paras))))
@@ -592,10 +596,9 @@ class SearchService:
         max_chars_per_page: int = 4000,
         max_pages: int | None = None,
     ) -> list[FetchResult]:
-        """Fetch multiple URLs concurrently."""
-        safe_urls = [u for u in urls if is_safe_public_url(u)]
+        """Fetch multiple URLs concurrently (SSRF checked asynchronously per URL in fetch_url)."""
         return await fetch_urls_parallel(
-            safe_urls,
+            list(urls),
             max_chars_per_page=max_chars_per_page,
             max_pages=max_pages,
         )
@@ -653,10 +656,14 @@ class SearchService:
                 search_coros.append(self.search(q, category=cat, max_results=per_query_num))
 
         responses_raw = await asyncio.gather(*search_coros, return_exceptions=True)
-        # Hybrid deep arXiv: also pull structured Atom abstracts when category='arxiv' & enabled
+        # Hybrid deep arXiv: only pull structured Atom abstracts if none of the parallel searches already hit arXiv
         providers_used: list[str] = []
         valid_responses: list[SearchResponse] = []
-        if cat == "arxiv" and use_planner and getattr(settings, "SEARCH_ENABLE_NATIVE_ARXIV", True):
+        already_queried_arxiv = any(
+            isinstance(r, SearchResponse) and r.provider == "arxiv" and r.results
+            for r in responses_raw
+        )
+        if cat == "arxiv" and use_planner and not already_queried_arxiv and getattr(settings, "SEARCH_ENABLE_NATIVE_ARXIV", True):
             try:
                 ax_extra = await arxiv_provider.search(queries[0], category="arxiv", max_results=per_query_num, freshness=freshness)
                 if ax_extra.results:
@@ -685,7 +692,18 @@ class SearchService:
             fallback_q = f"{seed_q} overview"
             if fallback_q in queries:
                 fallback_q = f"{seed_q} info"
-            response = await self.search(fallback_q, category=cat, max_results=per_query_num)
+            retry_kwargs: dict[str, Any] = {
+                "category": cat,
+                "max_results": per_query_num,
+                "freshness": freshness,
+                "is_explicit": is_explicit,
+            }
+            if bypass_cache:
+                retry_kwargs["bypass_cache"] = True
+            try:
+                response = await self.search(fallback_q, **retry_kwargs)
+            except TypeError:
+                response = await self.search(fallback_q, category=cat, max_results=per_query_num)
             search_calls += response.search_calls
             queries.append(fallback_q)
             if response.error:

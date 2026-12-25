@@ -1,11 +1,13 @@
 import time
 import urllib.parse
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 
 from backend.config import settings
 from backend.memory.db import db_helper
+from backend.middleware.admin_auth import require_admin_token
+from backend.sandbox.policy import execution_permission
 from backend.models.catalog import (
     PROVIDERS,
     VALID_TIER_PROVIDERS,
@@ -149,7 +151,7 @@ async def list_do_models():
     return {"models": get_models_for_provider("digitalocean")}
 
 
-@router.post("/tunnel")
+@router.post("/tunnel", dependencies=[Depends(require_admin_token)])
 async def set_tier3_tunnel(req: TunnelSetRequest):
     """Validate, probe, and persist a dynamic Tier-3 tunnel URL per channel or server."""
     ok, normalized_url, err = await validate_tier3_endpoint_url_async(req.endpoint_url)
@@ -172,7 +174,9 @@ async def set_tier3_tunnel(req: TunnelSetRequest):
     scope = (req.scope or "channel").lower()
     persisted = True
 
-    if scope in ("server", "community", "guild") and req.guild_id and req.guild_id != "dm":
+    if scope in ("server", "community", "guild"):
+        if not req.guild_id or req.guild_id == "dm":
+            raise HTTPException(status_code=400, detail="Server scope requires a valid guild_id.")
         kwargs = {
             "guild_id": req.guild_id,
             "default_endpoint_url": normalized_url,
@@ -216,7 +220,7 @@ async def set_tier3_tunnel(req: TunnelSetRequest):
     }
 
 
-@router.post("/set")
+@router.post("/set", dependencies=[Depends(require_admin_token)])
 async def set_model_selection(req: ModelSetRequest):
     if req.tier not in VALID_TIER_PROVIDERS:
         raise HTTPException(status_code=400, detail="Invalid tier. Choose 1, 2, or 3.")
@@ -262,7 +266,9 @@ async def set_model_selection(req: ModelSetRequest):
 
     scope = (req.scope or "channel").lower()
 
-    if scope in ["server", "community", "guild"] and req.guild_id and req.guild_id != "dm":
+    if scope in ["server", "community", "guild"]:
+        if not req.guild_id or req.guild_id == "dm":
+            raise HTTPException(status_code=400, detail="Server scope requires a valid guild_id.")
         kwargs = {
             "guild_id": req.guild_id,
             "default_tier": req.tier,
@@ -301,7 +307,7 @@ async def set_model_selection(req: ModelSetRequest):
         return {"status": "success", "scope": "channel", "data": out_data}
 
 
-@router.post("/reset")
+@router.post("/reset", dependencies=[Depends(require_admin_token)])
 async def reset_model_selection(channel_id: str = Query(..., max_length=30)):
     """Deletes a channel model override so it inherits the community server default."""
     success = await db_helper.delete_model_selection(channel_id)
@@ -324,20 +330,17 @@ async def get_full_system_info(channel_id: str = Query(..., max_length=30), guil
 
     channel_profile = await db_helper.get_channel_profile(channel_id)
     thinking_enabled = bool(channel_profile.get("thinking_enabled", False)) if channel_profile else False
+    guild_cfg = await db_helper.get_guild_config(guild_id) if (guild_id and guild_id != "dm") else None
     if channel_profile:
         mode = channel_profile.get("operating_mode", "hangout")
         temp = float(channel_profile.get("temperature", 0.2 if mode == "dev" else 0.85))
-        allow_code_exec = channel_profile.get("allow_code_exec", mode == "dev")
+    elif guild_cfg and guild_cfg.get("default_mode"):
+        mode = guild_cfg.get("default_mode", "hangout")
+        temp = 0.2 if mode == "dev" else 0.85
     else:
-        guild_cfg = await db_helper.get_guild_config(guild_id) if (guild_id and guild_id != "dm") else None
-        if guild_cfg and guild_cfg.get("default_mode"):
-            mode = guild_cfg.get("default_mode", "hangout")
-            temp = 0.2 if mode == "dev" else 0.85
-            allow_code_exec = (mode == "dev")
-        else:
-            mode = "hangout"
-            temp = 0.85
-            allow_code_exec = False
+        mode = "hangout"
+        temp = 0.85
+    allow_code_exec = execution_permission(channel_profile, (guild_cfg or {}).get("default_mode", "hangout"))
 
     return {
         "engine": {
@@ -345,7 +348,7 @@ async def get_full_system_info(channel_id: str = Query(..., max_length=30), guil
             "version": ZAUQ_VERSION,
             "creator": "Syed Muhammad Hassan / AgenticEra Systems",
             "license": "Apache License 2.0",
-            "backend_port": 8002,
+            "backend_port": settings.BACKEND_PORT,
             "status": "online",
         },
         "model": {

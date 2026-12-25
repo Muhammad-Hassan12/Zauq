@@ -1,4 +1,5 @@
 import io
+import re
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -13,35 +14,41 @@ class ExportSlash(commands.Cog):
         await interaction.response.defer(thinking=True)
         channel = interaction.channel
         limit = min(max(limit, 10), 100)
+        ch_name = getattr(channel, "name", "dm") or "dm"
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", ch_name)[:15] or "dm"
 
-        lines = [
-            f"# 📜 Zauq Chat Transcript Export",
-            f"**Channel:** #{channel.name} | **Guild ID:** `{interaction.guild_id or 'DM'}`",
-            f"**Exported At:** {interaction.created_at.strftime('%Y-%m-%d %H:%M:%S UTC')}",
-            f"**Total Messages:** {limit}",
-            "---",
-            ""
-        ]
+        entry_lines = []
+        msg_count = 0
 
         try:
             async for msg in channel.history(limit=limit, oldest_first=True):
+                msg_count += 1
                 timestamp = msg.created_at.strftime("%H:%M:%S")
                 author = f"**{msg.author.display_name}** (`@{msg.author.name}`)"
                 content = msg.content.strip()
                 if not content and msg.attachments:
                     content = f"*[Attached {len(msg.attachments)} file(s)]*"
 
-                lines.append(f"### [{timestamp}] {author}")
-                lines.append(f"{content}\n")
+                entry_lines.append(f"### [{timestamp}] {author}")
+                entry_lines.append(f"{content}\n")
 
-            md_content = "\n".join(lines)
+            header = [
+                f"# 📜 Zauq Chat Transcript Export",
+                f"**Channel:** #{ch_name} | **Guild ID:** `{interaction.guild_id or 'DM'}`",
+                f"**Exported At:** {interaction.created_at.strftime('%Y-%m-%d %H:%M:%S UTC')}",
+                f"**Total Messages:** {msg_count}",
+                "---",
+                ""
+            ]
+
+            md_content = "\n".join(header + entry_lines)
             file_bytes = io.BytesIO(md_content.encode("utf-8"))
-            filename = f"zauq_transcript_{channel.name[:15]}_{interaction.created_at.strftime('%Y%m%d')}.md"
+            filename = f"zauq_transcript_{safe_name}_{interaction.created_at.strftime('%Y%m%d')}.md"
 
             discord_file = discord.File(file_bytes, filename=filename)
             embed = discord.Embed(
                 title="📥 Export Complete",
-                description=f"Exported **{limit}** messages to `{filename}`.",
+                description=f"Exported **{msg_count}** messages to `{filename}`.",
                 color=discord.Color.green()
             )
             await interaction.followup.send(embed=embed, file=discord_file)

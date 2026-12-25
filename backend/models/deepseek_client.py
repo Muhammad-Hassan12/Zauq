@@ -108,12 +108,12 @@ class DeepSeekClient:
             "max_tokens": max_tokens,
             "stream": stream,
         }
-        if model in ('deepseek-flash', 'deepseek-v4-pro', 'deepseek-v4-flash'):
+        if model.lower() in ('deepseek-flash', 'deepseek-v4-pro', 'deepseek-v4-flash'):
             payload['thinking'] = {'type': 'enabled' if thinking_enabled else 'disabled'}
             if thinking_enabled:
                 payload.pop('temperature', None)
 
-        if "reasoner" in model.lower():
+        if "reasoner" in model.lower() or "deepseek-r1" in model.lower():
             payload.pop("temperature", None)
 
         if tools:
@@ -270,12 +270,14 @@ class DeepSeekClient:
                     canon_name = normalize_tool_call_name(raw_name)
                     raw_args = func.get("arguments", "{}")
                     if isinstance(raw_args, str):
+                        stripped = raw_args.strip()
                         try:
-                            args = json.loads(raw_args)
+                            parsed_args = json.loads(stripped) if stripped else {}
+                            args = parsed_args if isinstance(parsed_args, dict) else {"raw_args": raw_args}
                         except json.JSONDecodeError:
                             args = {"raw_args": raw_args}
                     else:
-                        args = raw_args or {}
+                        args = raw_args if isinstance(raw_args, dict) else {}
 
                     tool_calls.append(ToolCall(id=call_id, name=canon_name, arguments=args))
 

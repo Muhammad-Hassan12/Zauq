@@ -12,7 +12,8 @@ COPY config/mcp_servers.example.json ./config/mcp_servers.example.json
 
 # Create dedicated non-root user and hand over ownership
 RUN adduser --disabled-password --no-create-home --uid 1000 zauq \
-    && chown -R zauq:zauq /app
+    && mkdir -p /app/logs \
+    && chown -R zauq:zauq /app /app/logs
 USER zauq
 
 # Expose backend port

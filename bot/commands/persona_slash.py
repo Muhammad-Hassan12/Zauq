@@ -2,7 +2,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from bot.auth import check_admin_authorization, make_denied_embed
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 PERSONA_PRESETS = {
     "company_dev": (
@@ -44,10 +44,10 @@ class PersonaSlash(commands.Cog):
             "prompt": prompt,
         }
         try:
-            async with api_client(timeout=10.0) as client:
+            async with api_client(timeout=10.0, admin=True) as client:
                 res = await client.post(f"{BACKEND_URL}/api/chat/persona", json=payload)
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Could not update persona: {res.text}")
+                    await interaction.followup.send(f"⚠️ Could not update persona: {format_backend_error(res)}")
                     return
                 embed = discord.Embed(
                     title="🎭 Channel Persona Updated",
@@ -83,10 +83,10 @@ class PersonaSlash(commands.Cog):
             "prompt": prompt,
         }
         try:
-            async with api_client(timeout=10.0) as client:
+            async with api_client(timeout=10.0, admin=True) as client:
                 res = await client.post(f"{BACKEND_URL}/api/chat/persona", json=payload)
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Could not apply preset: {res.text}")
+                    await interaction.followup.send(f"⚠️ Could not apply preset: {format_backend_error(res)}")
                     return
                 embed = discord.Embed(
                     title="🎭 Persona Preset Applied",
@@ -111,7 +111,7 @@ class PersonaSlash(commands.Cog):
                     },
                 )
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Failed to fetch persona: {res.text}", ephemeral=True)
+                    await interaction.followup.send(f"⚠️ Failed to fetch persona: {format_backend_error(res)}", ephemeral=True)
                     return
                 d = res.json()
                 custom = d.get("custom_persona")
@@ -141,10 +141,10 @@ class PersonaSlash(commands.Cog):
             "prompt": None,
         }
         try:
-            async with api_client(timeout=10.0) as client:
+            async with api_client(timeout=10.0, admin=True) as client:
                 res = await client.post(f"{BACKEND_URL}/api/chat/persona", json=payload)
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Failed to reset persona: {res.text}")
+                    await interaction.followup.send(f"⚠️ Failed to reset persona: {format_backend_error(res)}")
                     return
                 embed = discord.Embed(
                     title="🔄 Channel Persona Reset",

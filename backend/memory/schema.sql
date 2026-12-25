@@ -399,15 +399,19 @@ ALTER TABLE guild_configs ADD CONSTRAINT guild_configs_default_provider_check CH
 CREATE OR REPLACE FUNCTION increment_memory_access(p_memory_id UUID)
 RETURNS void
 LANGUAGE sql
+SET search_path = public
 AS $$
     UPDATE user_memories
        SET access_count      = access_count + 1,
            last_accessed_at  = NOW()
      WHERE memory_id = p_memory_id;
 $$;
+REVOKE ALL ON FUNCTION increment_memory_access(UUID) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION increment_memory_access(UUID) TO service_role;
 
--- M-deliver: Add in-flight guard column to scheduled_reminders (idempotent delivery)
+-- M-deliver: Add in-flight guard + lease timestamp to scheduled_reminders (idempotent delivery)
 ALTER TABLE scheduled_reminders ADD COLUMN IF NOT EXISTS delivering BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE scheduled_reminders ADD COLUMN IF NOT EXISTS delivering_at TIMESTAMPTZ;
 
 -- M-timestamps: Consistent (created_at, updated_at) on all tables
 ALTER TABLE guild_configs      ADD COLUMN IF NOT EXISTS updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW();
@@ -417,3 +421,23 @@ ALTER TABLE model_selection     ADD COLUMN IF NOT EXISTS created_at   TIMESTAMPT
 -- Included migration: 007_v4_tier3_endpoints.sql
 ALTER TABLE model_selection ADD COLUMN IF NOT EXISTS endpoint_url TEXT;
 ALTER TABLE guild_configs   ADD COLUMN IF NOT EXISTS default_endpoint_url TEXT;
+
+-- Included migration: 008_v4_reconcile_schema.sql
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_policies
+         WHERE schemaname = 'public'
+           AND tablename = 'pending_actions'
+           AND policyname = 'pending_actions_service_role_all'
+    ) THEN
+        CREATE POLICY pending_actions_service_role_all
+            ON pending_actions FOR ALL TO service_role USING (true) WITH CHECK (true);
+    END IF;
+END;
+$$;
+CREATE INDEX IF NOT EXISTS idx_pending_actions_status_expires ON pending_actions(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_scheduled_reminders_pending ON scheduled_reminders(delivered, delivering, remind_at);
+CREATE INDEX IF NOT EXISTS idx_user_stats_guild_xp ON user_stats(guild_id, xp DESC);
+CREATE INDEX IF NOT EXISTS idx_request_logs_created_at ON request_logs(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_moderation_log_guild_created ON moderation_log(guild_id, created_at DESC);

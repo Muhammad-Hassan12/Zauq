@@ -40,7 +40,7 @@ class OpenAICompatibleClient:
             msg = raw_msg.to_dict() if isinstance(raw_msg, ToolResultMessage) else raw_msg
             role = msg.get("role", "user")
             continuation = msg.get('_provider_continuation', {})
-            if role in ('assistant', 'model') and continuation.get('provider') == 'openai_compatible':
+            if role in ('assistant', 'model') and continuation.get('provider') == self.provider_id:
                 import copy
                 formatted.append(copy.deepcopy(continuation['content']))
                 continue
@@ -122,9 +122,10 @@ class OpenAICompatibleClient:
             data = response.json()
             record_usage(self.provider_id, payload.get("model", self.default_model), data)
             try:
-                raw_text = data["choices"][0]["message"]["content"]
+                msg = data["choices"][0]["message"]
+                raw_text = msg.get("content") or ""
                 return sanitize_response_output(raw_text)
-            except (KeyError, IndexError):
+            except (KeyError, IndexError, TypeError):
                 raise RuntimeError(f"Unexpected response format from {self.base_url}: {data}")
 
     async def generate_agent_turn(
@@ -180,12 +181,14 @@ class OpenAICompatibleClient:
                     canon_name = normalize_tool_call_name(raw_name)
                     raw_args = func.get("arguments", "{}")
                     if isinstance(raw_args, str):
+                        stripped = raw_args.strip()
                         try:
-                            args = json.loads(raw_args)
+                            parsed_args = json.loads(stripped) if stripped else {}
+                            args = parsed_args if isinstance(parsed_args, dict) else {"raw_args": raw_args}
                         except json.JSONDecodeError:
                             args = {"raw_args": raw_args}
                     else:
-                        args = raw_args or {}
+                        args = raw_args if isinstance(raw_args, dict) else {}
 
                     tool_calls.append(ToolCall(id=call_id, name=canon_name, arguments=args))
 
@@ -193,7 +196,7 @@ class OpenAICompatibleClient:
                     text=clean_text if clean_text else None,
                     tool_calls=tool_calls,
                     raw_metadata=data,
-                    provider_continuation={'provider':'openai_compatible','content':choice},
+                    provider_continuation={'provider': self.provider_id, 'content': choice},
                 )
             except (KeyError, IndexError) as e:
                 raise RuntimeError(f"Unexpected response format from {self.base_url}: {data} ({e})")

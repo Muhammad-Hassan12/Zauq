@@ -1,7 +1,9 @@
+import re
+import urllib.parse
 import discord
 from discord import app_commands
 from discord.ext import commands
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 
 class PrivacySlash(commands.Cog):
@@ -18,7 +20,7 @@ class PrivacySlash(commands.Cog):
             async with api_client(timeout=10.0) as client:
                 res = await client.get(f"{BACKEND_URL}/api/memory/list", params={"user_id": user_id, "limit": 15})
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Failed to fetch memories: {res.text}", ephemeral=True)
+                    await interaction.followup.send(f"⚠️ Failed to fetch memories: {format_backend_error(res)}", ephemeral=True)
                     return
                 memories = res.json().get("memories", [])
                 if not memories:
@@ -44,22 +46,22 @@ class PrivacySlash(commands.Cog):
     @app_commands.describe(id="The memory ID or prefix shown in /memory list")
     async def delete_memory(self, interaction: discord.Interaction, id: str):
         await interaction.response.defer(thinking=True, ephemeral=True)
+        clean_id = id.strip()
+        if not re.fullmatch(r"[0-9a-fA-F-]{6,36}", clean_id):
+            await interaction.followup.send("⚠️ Invalid memory ID format. Use the hex ID or prefix shown in `/memory list`.", ephemeral=True)
+            return
         user_id = str(interaction.user.id)
         try:
+            encoded_id = urllib.parse.quote(clean_id, safe="")
             async with api_client(timeout=10.0) as client:
                 res = await client.delete(
-                    f"{BACKEND_URL}/api/memory/{id.strip()}",
+                    f"{BACKEND_URL}/api/memory/{encoded_id}",
                     params={"user_id": user_id},
                 )
                 if res.status_code != 200:
-                    detail = res.text
-                    try:
-                        detail = res.json().get("detail", detail)
-                    except Exception:
-                        pass
-                    await interaction.followup.send(f"⚠️ Could not delete memory: {detail}", ephemeral=True)
+                    await interaction.followup.send(f"⚠️ Could not delete memory: {format_backend_error(res)}", ephemeral=True)
                     return
-                deleted_id = res.json().get("deleted_memory_id", id)
+                deleted_id = res.json().get("deleted_memory_id", clean_id)
                 embed = discord.Embed(
                     title="🗑️ Memory Deleted",
                     description=f"Removed memory `{deleted_id}` from your episodic store.",
@@ -76,9 +78,9 @@ class PrivacySlash(commands.Cog):
 
         try:
             async with api_client(timeout=10.0) as client:
-                res = await client.delete(f"{BACKEND_URL}/api/admin/purge_user_data", params={"user_id": user_id})
+                res = await client.delete(f"{BACKEND_URL}/api/memory/purge", params={"user_id": user_id})
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Failed to purge data: {res.text}", ephemeral=True)
+                    await interaction.followup.send(f"⚠️ Failed to purge data: {format_backend_error(res)}", ephemeral=True)
                     return
 
                 data = res.json()

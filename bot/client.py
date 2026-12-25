@@ -1,6 +1,7 @@
 import io
 import os
 import re
+import time
 import zipfile
 import asyncio
 import logging
@@ -11,11 +12,16 @@ from discord import app_commands
 from discord.ext import commands
 from backend.config import settings
 from backend.logging_config import setup_logging
+from backend.parsers.file_parser import _sanitize_generated_filename
 from backend.search.service import should_deep_search
 from bot.stream_buffer import split_message_chunks, compress_assistant_history
 from bot.plugins import load_plugins
 from bot.auth import check_admin_authorization, make_denied_embed
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
+
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+_GUILD_MOD_CACHE: dict[str, tuple[float, bool]] = {}
+_GUILD_MOD_CACHE_TTL = 60.0
 
 setup_logging()
 logger = logging.getLogger("zauq.bot")
@@ -113,7 +119,10 @@ def replace_discord_mentions_for_llm(text: str, user_map: dict[str, tuple[str, s
 async def _check_message_admin_auth(message: discord.Message) -> bool:
     """Mirror bot.auth.check_admin_authorization rules for standard chat messages."""
     if not message.guild:
-        return True
+        try:
+            return bool(await bot.is_owner(message.author))
+        except Exception:
+            return False
     member = message.author
     if not isinstance(member, discord.Member):
         return False
@@ -122,8 +131,9 @@ async def _check_message_admin_auth(message: discord.Message) -> bool:
     if member.guild_permissions.manage_guild or member.guild_permissions.manage_channels:
         return True
     try:
-        async with api_client(timeout=3.0) as client:
-            res = await client.get(f"{BACKEND_URL}/api/admin/config", params={"guild_id": str(message.guild.id)})
+        gid = str(message.guild.id)
+        async with api_client(timeout=3.0, admin=True, guild_id=gid) as client:
+            res = await client.get(f"{BACKEND_URL}/api/admin/config", params={"guild_id": gid})
             if res.status_code == 200:
                 admin_role_id = res.json().get("admin_role_id")
                 if admin_role_id and str(admin_role_id) in {str(r.id) for r in member.roles}:
@@ -133,10 +143,27 @@ async def _check_message_admin_auth(message: discord.Message) -> bool:
     return False
 
 
+async def _is_guild_moderation_enabled(guild_id: str) -> bool:
+    now = time.monotonic()
+    cached = _GUILD_MOD_CACHE.get(guild_id)
+    if cached and (now - cached[0]) < _GUILD_MOD_CACHE_TTL:
+        return cached[1]
+    enabled = False
+    try:
+        async with api_client(timeout=3.0, admin=True, guild_id=guild_id) as client:
+            res = await client.get(f"{BACKEND_URL}/api/admin/config", params={"guild_id": guild_id})
+            if res.status_code == 200:
+                enabled = bool(res.json().get("moderation_enabled", False))
+    except Exception:
+        pass
+    _GUILD_MOD_CACHE[guild_id] = (now, enabled)
+    return enabled
+
+
 async def _award_xp_bg(user_id: str, guild_id: str, display_name: str) -> None:
     """Non-blocking XP award using properly URL-encoded query parameters."""
     try:
-        async with api_client(timeout=5.0) as client:
+        async with api_client(timeout=5.0, user_id=user_id, guild_id=guild_id) as client:
             await client.post(
                 f"{BACKEND_URL}/api/xp/award",
                 params={
@@ -170,10 +197,46 @@ class ZauqBot(commands.Bot):
         await load_plugins(self)
         self._reminder_task = asyncio.create_task(reminder_polling_loop())
 
+    async def close(self) -> None:
+        if self._reminder_task and not self._reminder_task.done():
+            self._reminder_task.cancel()
+            try:
+                await self._reminder_task
+            except asyncio.CancelledError:
+                pass
+        await super().close()
 
-bot = ZauqBot(command_prefix="!", intents=intents)
+
+bot = ZauqBot(
+    command_prefix="!",
+    intents=intents,
+    allowed_mentions=discord.AllowedMentions.none(),
+)
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+    """Global slash command error handler so permission checks never time out silently."""
+    if isinstance(error, app_commands.MissingPermissions):
+        msg = "🔒 You do not have the required Discord permissions to run this command."
+    elif isinstance(error, app_commands.NoPrivateMessage):
+        msg = "⚠️ This command can only be used inside a server."
+    elif isinstance(error, app_commands.CheckFailure):
+        msg = "🔒 You are not authorized to run this command."
+    else:
+        logger.error("Unhandled app command error: %s", error)
+        msg = "❌ An unexpected error occurred while running this command."
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+    except Exception:
+        pass
+
 
 AUDIO_EXTENSIONS = {".ogg", ".mp3", ".wav", ".m4a", ".aac", ".flac", ".opus", ".webm", ".oga"}
+
 
 async def reminder_polling_loop():
     """Background worker that polls pending reminders every 30 seconds and posts to Discord."""
@@ -183,37 +246,68 @@ async def reminder_polling_loop():
             await asyncio.sleep(30)
             async with api_client(timeout=10.0) as client:
                 res = await client.get(f"{BACKEND_URL}/api/reminders/pending")
-                if res.status_code == 200:
-                    reminders = res.json().get("reminders", [])
-                    for rem in reminders:
-                        rem_id = rem.get("reminder_id")
-                        channel_id = rem.get("channel_id")
-                        user_id = rem.get("user_id")
-                        msg_text = rem.get("message")
+                if res.status_code != 200:
+                    continue
+                reminders = res.json().get("reminders", [])
+                for rem in reminders:
+                    rem_id = str(rem.get("reminder_id") or "")
+                    channel_id = str(rem.get("channel_id") or "")
+                    user_id = str(rem.get("user_id") or "")
+                    msg_text = str(rem.get("message") or "")[:3900]
+                    if not rem_id:
+                        continue
 
-                        # Mark as in-flight BEFORE posting so a restart won't re-deliver
-                        await client.post(f"{BACKEND_URL}/api/reminders/mark_delivering?reminder_id={rem_id}")
+                    claim_res = await client.post(
+                        f"{BACKEND_URL}/api/reminders/mark_delivering",
+                        params={"reminder_id": rem_id},
+                    )
+                    if claim_res.status_code != 200 or not claim_res.json().get("claimed", True):
+                        continue
 
-                        channel = bot.get_channel(int(channel_id)) if channel_id and channel_id.isdigit() else None
-                        if channel:
-                            embed = discord.Embed(
-                                title="⏰ Reminder Alert!",
-                                description=f"<@{user_id}>, you asked me to remind you:\n\n\"{msg_text}\"",
-                                color=discord.Color.gold()
-                            )
-                            try:
-                                await channel.send(content=f"<@{user_id}>", embed=embed)
-                            except Exception as send_err:
-                                logger.error(f"Failed to send reminder {rem_id} to channel {channel_id}: {send_err}")
-                                # Don't mark delivered on send failure... it will retry next cycle
-                                # (delivering=True prevents re-fetch, so reset it)
-                                await client.post(
-                                    f"{BACKEND_URL}/api/reminders/mark_delivering?reminder_id={rem_id}&reset=true"
-                                )
-                                continue
+                    target = bot.get_channel(int(channel_id)) if channel_id.isdigit() else None
+                    if target is None and channel_id.isdigit():
+                        try:
+                            target = await bot.fetch_channel(int(channel_id))
+                        except Exception:
+                            target = None
+                    if target is None and user_id.isdigit():
+                        try:
+                            target = await bot.fetch_user(int(user_id))
+                        except Exception:
+                            target = None
 
-                        # Mark as fully delivered
-                        await client.post(f"{BACKEND_URL}/api/reminders/mark_delivered?reminder_id={rem_id}")
+                    if target is None:
+                        logger.warning("Could not resolve target for reminder %s (channel=%s)", rem_id, channel_id)
+                        await client.post(
+                            f"{BACKEND_URL}/api/reminders/mark_delivering",
+                            params={"reminder_id": rem_id, "reset": "true"},
+                        )
+                        continue
+
+                    embed = discord.Embed(
+                        title="⏰ Reminder Alert!",
+                        description=f"<@{user_id}>, you asked me to remind you:\n\n\"{msg_text}\"",
+                        color=discord.Color.gold()
+                    )
+                    mention_obj = discord.AllowedMentions(
+                        everyone=False,
+                        roles=False,
+                        users=[discord.Object(id=int(user_id))] if user_id.isdigit() else False,
+                    )
+                    try:
+                        await target.send(content=f"<@{user_id}>", embed=embed, allowed_mentions=mention_obj)
+                    except Exception as send_err:
+                        logger.error(f"Failed to send reminder {rem_id} to channel {channel_id}: {send_err}")
+                        await client.post(
+                            f"{BACKEND_URL}/api/reminders/mark_delivering",
+                            params={"reminder_id": rem_id, "reset": "true"},
+                        )
+                        continue
+
+                    await client.post(
+                        f"{BACKEND_URL}/api/reminders/mark_delivered",
+                        params={"reminder_id": rem_id},
+                    )
         except asyncio.CancelledError:
             break
         except Exception as e:
@@ -247,7 +341,7 @@ async def mode_command(interaction: discord.Interaction, mode: app_commands.Choi
     chosen_scope = scope.value if scope else "channel"
 
     try:
-        async with api_client(timeout=10.0) as client:
+        async with api_client(timeout=10.0, admin=True, guild_id=guild_id, user_id=str(interaction.user.id)) as client:
             payload = {
                 "channel_id": channel_id,
                 "guild_id": guild_id,
@@ -256,7 +350,8 @@ async def mode_command(interaction: discord.Interaction, mode: app_commands.Choi
             }
             res = await client.post(f"{BACKEND_URL}/api/chat/profile", json=payload)
             if res.status_code == 200:
-                if chosen_scope == "server":
+                saved_scope = res.json().get("scope", chosen_scope)
+                if saved_scope == "server":
                     embed = discord.Embed(
                         title="🌐 Community Default Mode Set",
                         description=f"The entire server **{interaction.guild.name if interaction.guild else ''}** is now permanently set to **{mode.name}**.",
@@ -272,7 +367,7 @@ async def mode_command(interaction: discord.Interaction, mode: app_commands.Choi
                     embed.set_footer(text="Use '/mode_reset' to revert this channel back to community server defaults.")
                 await interaction.followup.send(embed=embed)
             else:
-                await interaction.followup.send(f"⚠️ Channel mode set to **{mode.name}** (warning: {res.text})")
+                await interaction.followup.send(f"⚠️ Failed to set mode: {format_backend_error(res)}")
     except Exception as e:
         await interaction.followup.send(f"❌ Failed to set mode: {e}")
 
@@ -286,8 +381,8 @@ async def mode_reset_command(interaction: discord.Interaction):
 
     channel_id = str(interaction.channel_id)
     try:
-        async with api_client(timeout=10.0) as client:
-            res = await client.post(f"{BACKEND_URL}/api/chat/profile/reset?channel_id={channel_id}")
+        async with api_client(timeout=10.0, admin=True, user_id=str(interaction.user.id)) as client:
+            res = await client.post(f"{BACKEND_URL}/api/chat/profile/reset", params={"channel_id": channel_id})
             if res.status_code == 200:
                 embed = discord.Embed(
                     title="🔄 Channel Mode Override Cleared",
@@ -296,13 +391,13 @@ async def mode_reset_command(interaction: discord.Interaction):
                 )
                 await interaction.followup.send(embed=embed)
             else:
-                await interaction.followup.send(f"⚠️ Failed to reset channel mode: {res.text}")
+                await interaction.followup.send(f"⚠️ Failed to reset channel mode: {format_backend_error(res)}")
     except Exception as e:
         await interaction.followup.send(f"❌ Error resetting channel mode: {e}")
 
 @bot.command(name="sync")
 async def sync_slash_commands(ctx):
-    """Owner/Admin-only slash command sync to current Discord server."""
+    """Owner/Admin-only slash command sync."""
     is_owner = await bot.is_owner(ctx.author)
     is_admin = bool(ctx.guild and getattr(getattr(ctx.author, "guild_permissions", None), "administrator", False))
     if not (is_owner or is_admin):
@@ -311,14 +406,20 @@ async def sync_slash_commands(ctx):
 
     status_msg = await ctx.send("🔄 *Syncing slash commands with Discord Gateway...*")
     try:
-        bot.tree.copy_global_to(guild=ctx.guild)
-        guild_synced = await bot.tree.sync(guild=ctx.guild)
-        global_synced = await bot.tree.sync()
-        await status_msg.edit(
-            content=f"✅ **Slash Commands Synced Instantly!**\n"
-                    f"• Synced **{len(guild_synced)}** commands directly to **{ctx.guild.name}**\n"
-                    f"• Synced **{len(global_synced)}** global commands"
-        )
+        if ctx.guild:
+            bot.tree.copy_global_to(guild=ctx.guild)
+            guild_synced = await bot.tree.sync(guild=ctx.guild)
+            global_synced = await bot.tree.sync()
+            await status_msg.edit(
+                content=f"✅ **Slash Commands Synced Instantly!**\n"
+                        f"• Synced **{len(guild_synced)}** commands directly to **{ctx.guild.name}**\n"
+                        f"• Synced **{len(global_synced)}** global commands"
+            )
+        else:
+            global_synced = await bot.tree.sync()
+            await status_msg.edit(
+                content=f"✅ **Global Slash Commands Synced!** (**{len(global_synced)}** commands)"
+            )
     except Exception as e:
         await status_msg.edit(content=f"❌ Slash sync failed: {str(e)}")
 
@@ -330,19 +431,9 @@ async def on_ready():
         logger.debug("Gateway reconnected; skipping duplicate slash command sync.")
         return
     try:
-        # Global sync (runs once per process startup; cogs loaded in setup_hook)
+        # Global sync only — avoids registering every slash command twice per guild
         synced = await bot.tree.sync()
         logger.info(f"✅ Synced {len(synced)} global slash commands with Discord Gateway.")
-
-        # Immediate Guild Sync for zero propagation latency
-        for g in bot.guilds:
-            try:
-                bot.tree.copy_global_to(guild=g)
-                g_synced = await bot.tree.sync(guild=g)
-                logger.info(f"✅ Instantly synced {len(g_synced)} commands to Guild: {g.name} ({g.id})")
-            except Exception as g_err:
-                logger.warning(f"Guild sync skipped for {g.id}: {g_err}")
-
         bot._commands_synced = True
     except Exception as e:
         logger.error(f"Failed during bot startup sync: {e}")
@@ -355,9 +446,39 @@ async def on_message(message: discord.Message):
     # Allow prefix commands like !sync to execute
     await bot.process_commands(message)
 
-    # 1. Non-blocking, URL-safe XP award for message participation
+    # 1. Non-blocking, URL-safe XP award (held via strong task ref)
     guild_id = str(message.guild.id) if message.guild else "dm"
-    asyncio.create_task(_award_xp_bg(str(message.author.id), guild_id, message.author.display_name))
+    xp_task = asyncio.create_task(_award_xp_bg(str(message.author.id), guild_id, message.author.display_name))
+    _BACKGROUND_TASKS.add(xp_task)
+    xp_task.add_done_callback(_BACKGROUND_TASKS.discard)
+
+    # 1b. AI Moderation runs on ALL guild messages (raw content only) when enabled for the guild
+    if message.guild and message.content and not message.content.startswith("!sync"):
+        try:
+            if await _is_guild_moderation_enabled(str(message.guild.id)):
+                mod_payload = {
+                    "guild_id": str(message.guild.id),
+                    "channel_id": str(message.channel.id),
+                    "user_id": str(message.author.id),
+                    "message_content": message.content[:4000],
+                }
+                async with api_client(
+                    timeout=5.0,
+                    user_id=str(message.author.id),
+                    guild_id=str(message.guild.id),
+                ) as client:
+                    mod_res = await client.post(f"{BACKEND_URL}/api/moderation/check", json=mod_payload)
+                    if mod_res.status_code == 200 and mod_res.json().get("action") == "delete":
+                        try:
+                            await message.delete()
+                            await message.author.send(
+                                "⚠️ Your message was removed automatically for violating community content guidelines."
+                            )
+                        except Exception:
+                            pass
+                        return
+        except Exception:
+            pass
 
     # 2. Check if message warrants bot response (Mention, DM, Eligible Thread, or Direct Reply to Bot)
     is_mentioned = bot.user in message.mentions
@@ -365,13 +486,15 @@ async def on_message(message: discord.Message):
     is_thread = isinstance(message.channel, discord.Thread)
 
     is_reply_to_bot = False
+    cached_ref_msg = None
     if message.reference:
         if getattr(message.reference, "resolved", None) and isinstance(message.reference.resolved, discord.Message):
-            is_reply_to_bot = (message.reference.resolved.author.id == bot.user.id)
+            cached_ref_msg = message.reference.resolved
+            is_reply_to_bot = (cached_ref_msg.author.id == bot.user.id)
         elif message.reference.message_id:
             try:
-                ref_msg = await message.channel.fetch_message(message.reference.message_id)
-                if ref_msg and ref_msg.author.id == bot.user.id:
+                cached_ref_msg = await message.channel.fetch_message(message.reference.message_id)
+                if cached_ref_msg and cached_ref_msg.author.id == bot.user.id:
                     is_reply_to_bot = True
             except Exception:
                 pass
@@ -385,8 +508,8 @@ async def on_message(message: discord.Message):
     if not (is_mentioned or is_dm or thread_ok or is_reply_to_bot):
         return
 
-    # If it was a prefix command like !sync, don't trigger AI response
-    if message.content.startswith("!"):
+    # Only skip actual registered prefix commands (!sync), not ordinary messages like "!important"
+    if message.content.strip().startswith("!sync"):
         return
 
     # Extract user query (strip mention if tagged)
@@ -402,7 +525,12 @@ async def on_message(message: discord.Message):
             await message.reply(embed=make_denied_embed(), mention_author=False)
             return
         try:
-            async with api_client(timeout=15.0) as client:
+            async with api_client(
+                timeout=15.0,
+                admin=True,
+                user_id=str(message.author.id),
+                guild_id=str(message.guild.id) if message.guild else "dm",
+            ) as client:
                 t_res = await client.post(
                     f"{BACKEND_URL}/api/model/tunnel",
                     json={
@@ -415,11 +543,7 @@ async def on_message(message: discord.Message):
                     },
                 )
             if t_res.status_code != 200:
-                try:
-                    detail = t_res.json().get("detail", t_res.text)
-                except Exception:
-                    detail = t_res.text
-                await message.reply(f"⚠️ Could not connect tunnel: {detail}", mention_author=False)
+                await message.reply(f"⚠️ Could not connect tunnel: {format_backend_error(t_res)}", mention_author=False)
                 return
             t_data = t_res.json()
             embed = discord.Embed(
@@ -440,12 +564,14 @@ async def on_message(message: discord.Message):
             await message.reply(f"❌ Failed to configure tunnel: {t_err}", mention_author=False)
         return
 
-    # Process attachments (Images, Audio/Voice Notes, Documents)
+    # Process attachments (capped at 4 total across message + reply + forwards to match ChatRequest)
     attachments_payload = []
     is_voice_input = False
 
     if message.attachments:
         for att in message.attachments[:4]:
+            if len(attachments_payload) >= 4:
+                break
             try:
                 if att.size > 10 * 1024 * 1024:
                     logger.warning(f"Attachment {att.filename} exceeds 10MB limit. Skipping.")
@@ -467,23 +593,14 @@ async def on_message(message: discord.Message):
             except Exception as att_err:
                 logger.warning(f"Failed to read attachment {att.filename}: {att_err}")
 
-    # 2. Ingest Replied-to Reference Message (if this message is a Reply)
+    # 2. Ingest Replied-to Reference Message (reuse cached_ref_msg to avoid duplicate Discord API call)
     ref_context_parts = []
     if message.reference:
-        ref_msg = None
-        if getattr(message.reference, "resolved", None) and isinstance(message.reference.resolved, discord.Message):
-            ref_msg = message.reference.resolved
-        elif message.reference.message_id:
-            try:
-                ref_msg = await message.channel.fetch_message(message.reference.message_id)
-            except Exception as ref_err:
-                logger.debug(f"Could not fetch referenced message {message.reference.message_id}: {ref_err}")
-
+        ref_msg = cached_ref_msg
         if ref_msg:
             ref_author = ref_msg.author.display_name
             ref_text = ref_msg.content or ""
 
-            # Extract content and URLs from embeds inside the referenced message
             for emb in ref_msg.embeds:
                 if emb.url and emb.url not in ref_text:
                     ref_text += f"\n{emb.url}"
@@ -495,9 +612,10 @@ async def on_message(message: discord.Message):
             if ref_text.strip():
                 ref_context_parts.append(f"[Replied to @{ref_author}'s message:\n\"{ref_text.strip()}\"]")
 
-            # Extract attachments from referenced message (images, audio, docs)
-            if ref_msg.attachments:
+            if ref_msg.attachments and len(attachments_payload) < 4:
                 for att in ref_msg.attachments[:3]:
+                    if len(attachments_payload) >= 4:
+                        break
                     try:
                         if att.size <= 10 * 1024 * 1024:
                             att_bytes = await att.read()
@@ -520,6 +638,8 @@ async def on_message(message: discord.Message):
             if getattr(snapshot, "content", None):
                 ref_context_parts.append(f"[Forwarded message content:\n\"{snapshot.content.strip()}\"]")
             for att in getattr(snapshot, "attachments", [])[:3]:
+                if len(attachments_payload) >= 4:
+                    break
                 try:
                     if att.size <= 10 * 1024 * 1024:
                         att_bytes = await att.read()
@@ -538,29 +658,6 @@ async def on_message(message: discord.Message):
     # If user sent a voice note without a text caption
     if not content:
         content = "[Voice Note Audio Input]" if is_voice_input else "Hello!"
-
-    # 4. AI Moderation Check
-    if message.guild and content != "[Voice Note Audio Input]":
-        try:
-            mod_payload = {
-                "guild_id": str(message.guild.id),
-                "channel_id": str(message.channel.id),
-                "user_id": str(message.author.id),
-                "message_content": content
-            }
-            async with api_client(timeout=5.0) as client:
-                mod_res = await client.post(f"{BACKEND_URL}/api/moderation/check", json=mod_payload)
-                if mod_res.status_code == 200:
-                    mod_data = mod_res.json()
-                    if mod_data.get("action") == "delete":
-                        try:
-                            await message.delete()
-                            await message.author.send("⚠️ Your message was removed automatically for violating community content guidelines.")
-                        except Exception:
-                            pass
-                        return
-        except Exception:
-            pass
 
     target_channel = message.channel
     wants_thread = any(kw in content.lower() for kw in ["start a thread", "in a thread", "make a thread", "thread:"])
@@ -692,7 +789,7 @@ async def on_message(message: discord.Message):
             heartbeat_task.cancel()
 
             if res.status_code != 200:
-                await initial_msg.edit(content=f"❌ Backend Error ({res.status_code}): {res.text}")
+                await initial_msg.edit(content=f"❌ Backend Error ({res.status_code}): {format_backend_error(res)}")
                 return
 
             res_data = res.json()
@@ -715,7 +812,8 @@ async def on_message(message: discord.Message):
                         zip_buffer = io.BytesIO()
                         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
                             for f_item in files_payload:
-                                zip_file.writestr(f_item["filename"], base64.b64decode(f_item["bytes_b64"]))
+                                safe_zip_name = _sanitize_generated_filename(f_item.get("filename", "")) or "file.txt"
+                                zip_file.writestr(safe_zip_name, base64.b64decode(f_item["bytes_b64"]))
                         zip_buffer.seek(0)
                         discord_files.append(discord.File(zip_buffer, filename="project_files.zip"))
                     except Exception as zip_err:
@@ -770,10 +868,13 @@ async def on_message(message: discord.Message):
             for follow_up_chunk in chunks[1:]:
                 await target_channel.send(content=follow_up_chunk, allowed_mentions=safe_mentions)
 
-            # Attach generated files / zip bundle / audio reply
+            # Attach generated files / zip bundle / audio reply (Discord hard limit: 10 files per message)
             if discord_files:
                 try:
-                    await target_channel.send(content="📎 **Download Generated File(s):**", files=discord_files)
+                    for i in range(0, len(discord_files), 10):
+                        batch = discord_files[i:i + 10]
+                        label = "📎 **Download Generated File(s):**" if i == 0 else "📎 **Additional File(s):**"
+                        await target_channel.send(content=label, files=batch)
                 except Exception as upload_err:
                     logger.error(f"Failed to send Discord file attachments: {upload_err}")
                     await target_channel.send(content=f"⚠️ *File attachment upload failed: {upload_err}*")
@@ -790,11 +891,11 @@ async def on_message(message: discord.Message):
                                 act_data = act_res.json()
                                 action_view = ActionConfirmationView(
                                     action_id=action_id,
-                                    initiator_id=act_data.get("initiator_id") or str(message.author.id),
+                                    initiator_id=act_data.get("user_id") or str(message.author.id),
                                     tool_name=act_data.get("tool_name") or trace_item.get("tool", "unknown"),
                                     arguments=act_data.get("arguments", {}),
                                     risk=act_data.get("risk", "write"),
-                                    signature=act_data.get('signature'),
+                                    signature=trace_item.get("action_signature") or act_data.get("signature"),
                                 )
                                 confirm_embed = action_view.build_preview_embed()
                                 confirm_msg = await target_channel.send(embed=confirm_embed, view=action_view)

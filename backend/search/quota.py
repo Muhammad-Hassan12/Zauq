@@ -8,9 +8,15 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 
 from backend.config import settings
 
@@ -65,16 +71,37 @@ class SerperQuotaTracker:
         p = self._path()
         if not p:
             return
+        tmp_name: str | None = None
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
-            tmp = p.with_suffix(".tmp")
-            tmp.write_text(
-                json.dumps({"day": self._day, "used": self._used}),
-                encoding="utf-8",
-            )
-            os.replace(tmp, p)
+            lock_path = p.with_suffix(".lock")
+            with open(lock_path, "a+", encoding="utf-8") as lock_file:
+                if fcntl is not None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="w",
+                        encoding="utf-8",
+                        dir=p.parent,
+                        prefix=".serper_quota_",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as tmp_file:
+                        tmp_name = tmp_file.name
+                        json.dump({"day": self._day, "used": self._used}, tmp_file)
+                    os.replace(tmp_name, p)
+                    tmp_name = None
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
         except Exception as exc:
             logger.debug(f"Could not persist Serper quota state: {exc}")
+        finally:
+            if tmp_name and os.path.exists(tmp_name):
+                try:
+                    os.remove(tmp_name)
+                except OSError:
+                    pass
 
     def _limits(self) -> tuple[int, int]:
         daily_limit = max(0, int(getattr(settings, "SERPER_DAILY_CALL_LIMIT", 50)))

@@ -88,8 +88,9 @@ class ToolExecutor:
             if not isinstance(arguments, dict):
                 raise ValueError('Arguments must be an object')
             Draft202012Validator(spec.input_schema).validate(arguments)
-        except Exception:
-            return ToolResult(tool_name=spec.name, success=False, error='Invalid tool arguments: schema validation failed', metadata={"dispatched": False})
+        except Exception as ve:
+            detail = sanitize_secrets(str(getattr(ve, "message", ve))[:200])
+            return ToolResult(tool_name=spec.name, success=False, error=f'Invalid tool arguments: {detail}', metadata={"dispatched": False})
 
         # Step 2: Policy check
         decision = self._policy.evaluate(
@@ -157,11 +158,29 @@ class ToolExecutor:
             result.metadata['dispatched'] = True
             if isinstance(raw, dict) and (raw.get('success') is False or raw.get('error')):
                 result.success = False
-                result.error = sanitize_secrets(str(raw.get('error') or 'Tool reported failure'))
+                err_raw = raw.get('error') or raw.get('stderr') or 'Tool reported failure'
+                result.error = sanitize_secrets(str(err_raw)[:500])
+            max_chars = settings.SANDBOX_MAX_OUTPUT_CHARS
             serialized = json.dumps(result.content, default=str, ensure_ascii=False)
-            if len(serialized) > settings.SANDBOX_MAX_OUTPUT_CHARS:
-                result.content = (serialized[:max(0, settings.SANDBOX_MAX_OUTPUT_CHARS-19)] + '\n[Output truncated]')[:settings.SANDBOX_MAX_OUTPUT_CHARS]
+            if len(serialized) > max_chars:
                 result.metadata['truncated'] = True
+                if isinstance(result.content, dict):
+                    trimmed = dict(result.content)
+                    # Trim large text fields first so structured keys (exit_code, from_cache, search_calls, url) survive
+                    for field_key in ('content', 'context_text', 'stdout', 'stderr', 'snippet', 'text', 'output'):
+                        if field_key in trimmed and isinstance(trimmed[field_key], str) and len(trimmed[field_key]) > 200:
+                            excess = len(json.dumps(trimmed, default=str, ensure_ascii=False)) - max_chars
+                            if excess <= 0:
+                                break
+                            keep = max(100, len(trimmed[field_key]) - excess - 32)
+                            trimmed[field_key] = trimmed[field_key][:keep] + '\n[Output truncated]'
+                    if len(json.dumps(trimmed, default=str, ensure_ascii=False)) <= max_chars:
+                        result.content = trimmed
+                    else:
+                        trimmed_str = json.dumps(trimmed, default=str, ensure_ascii=False)
+                        result.content = (trimmed_str[:max(0, max_chars - 19)] + '\n[Output truncated]')[:max_chars]
+                else:
+                    result.content = (serialized[:max(0, max_chars - 19)] + '\n[Output truncated]')[:max_chars]
 
             logger.info(
                 f"{run_tag}{call_tag}tool={spec.name} status={'ok' if result.success else 'error'} duration={duration_ms}ms"

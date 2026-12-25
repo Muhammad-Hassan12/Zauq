@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import json
 import logging
 import time
@@ -30,15 +31,29 @@ def extract_turn_usage(raw_meta: dict[str, Any]) -> tuple[int | None, int | None
     """Extract (input_tokens, output_tokens) from raw provider response metadata."""
     if not raw_meta:
         return (None, None)
+
+    def _valid_int(v: Any) -> int | None:
+        return v if (isinstance(v, int) and not isinstance(v, bool) and v >= 0) else None
+
     usage_meta = raw_meta.get("usageMetadata")
     if usage_meta and isinstance(usage_meta, dict):
-        in_t = usage_meta.get("promptTokenCount")
-        out_t = usage_meta.get("candidatesTokenCount")
+        in_t = _valid_int(usage_meta.get("promptTokenCount"))
+        out_base = _valid_int(usage_meta.get("candidatesTokenCount"))
+        thoughts = _valid_int(usage_meta.get("thoughtsTokenCount")) or 0
+        out_t = (out_base + thoughts) if out_base is not None else None
         return (in_t, out_t)
     usage = raw_meta.get("usage")
     if usage and isinstance(usage, dict):
-        in_t = usage.get("prompt_tokens") or usage.get("input_tokens")
-        out_t = usage.get("completion_tokens") or usage.get("output_tokens")
+        in_t = _valid_int(usage.get("prompt_tokens"))
+        if in_t is None:
+            in_t = _valid_int(usage.get("input_tokens"))
+        cache_r = _valid_int(usage.get("cache_read_input_tokens")) or 0
+        cache_w = _valid_int(usage.get("cache_creation_input_tokens")) or 0
+        if in_t is not None and (cache_r or cache_w):
+            in_t += cache_r + cache_w
+        out_t = _valid_int(usage.get("completion_tokens"))
+        if out_t is None:
+            out_t = _valid_int(usage.get("output_tokens"))
         return (in_t, out_t)
     return (None, None)
 
@@ -52,6 +67,7 @@ class ToolTraceItem:
     error: Optional[str] = None
     requires_confirmation: bool = False
     action_id: Optional[str] = None
+    action_signature: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         d = {
@@ -63,6 +79,8 @@ class ToolTraceItem:
         if self.requires_confirmation:
             d["requires_confirmation"] = True
             d["action_id"] = self.action_id
+            if self.action_signature:
+                d["action_signature"] = self.action_signature
         return d
 
 
@@ -85,6 +103,7 @@ class AgentRunResult:
     output_tokens: Optional[int] = None
     agent_run_id: Optional[str] = None
     incomplete: bool = False
+    evidence_urls: List[str] = field(default_factory=list)
 
 
 class AgentRuntime:
@@ -119,6 +138,7 @@ class AgentRuntime:
         deep_search: bool = False,
         max_search_calls: Optional[int] = None,
         max_pages_fetched: Optional[int] = None,
+        turn_timeout: Optional[float] = None,
     ) -> AgentRunResult:
         """Run the bounded agent loop to completion.
 
@@ -199,6 +219,7 @@ class AgentRuntime:
         selected_specs = {t.name:t for t in tools}
         tool_traces: List[Dict[str, Any]] = []
         call_signatures_seen: Set[str] = set()
+        evidence_urls: Set[str] = set()
         model_turns = 0
         code_repair_attempts_used = 0
         loop_detected = False
@@ -209,7 +230,8 @@ class AgentRuntime:
                                   sandbox_calls=budget.sandbox_calls_used, mcp_calls=budget.mcp_calls_used,
                                   tool_failures=budget.tool_failures_used, duration_ms=int((time.monotonic()-start_time)*1000),
                                   input_tokens=total_input_tokens, output_tokens=total_output_tokens,
-                                  agent_run_id=agent_run_id, incomplete=True)
+                                  agent_run_id=agent_run_id, incomplete=True,
+                                  evidence_urls=sorted(evidence_urls))
 
         logger.debug(
             f"Starting AgentRuntime with provider='{provider}', model='{model_name}', "
@@ -221,16 +243,29 @@ class AgentRuntime:
             model_turns += 1
 
             try:
-                turn: AgentModelTurn = await self.router.generate_agent_turn(
-                messages=working_messages,
-                tools=tools,
-                provider=provider,
-                model_name=model_name,
-                system_prompt=system_prompt,
-                temperature=temperature,
-                media_parts=media_parts,
-                thinking_enabled=thinking_enabled,
-                )
+                if turn_timeout is not None:
+                    async with asyncio.timeout(turn_timeout):
+                        turn: AgentModelTurn = await self.router.generate_agent_turn(
+                            messages=working_messages,
+                            tools=tools,
+                            provider=provider,
+                            model_name=model_name,
+                            system_prompt=system_prompt,
+                            temperature=temperature,
+                            media_parts=media_parts,
+                            thinking_enabled=thinking_enabled,
+                        )
+                else:
+                    turn = await self.router.generate_agent_turn(
+                        messages=working_messages,
+                        tools=tools,
+                        provider=provider,
+                        model_name=model_name,
+                        system_prompt=system_prompt,
+                        temperature=temperature,
+                        media_parts=media_parts,
+                        thinking_enabled=thinking_enabled,
+                    )
             except Exception:
                 if tool_traces:
                     return partial_result('The selected provider failed after tool activity. The run stopped without replaying actions; completed tool results are shown in the trace.')
@@ -265,6 +300,7 @@ class AgentRuntime:
                     input_tokens=total_input_tokens,
                     output_tokens=total_output_tokens,
                     agent_run_id=agent_run_id,
+                    evidence_urls=sorted(evidence_urls),
                 )
 
             # Model requested one or more tool calls
@@ -350,9 +386,23 @@ class AgentRuntime:
                 if dispatched and call.name == "web.search":
                     content = tool_res.content if isinstance(tool_res.content, dict) else {}
                     budget.search_calls_used += content.get('search_calls', int(not content.get('from_cache', False)))
+                    for u in (content.get("all_urls") or []):
+                        if isinstance(u, str) and u:
+                            evidence_urls.add(u)
+                    for item in (content.get("results") or []):
+                        if isinstance(item, dict) and item.get("url"):
+                            evidence_urls.add(str(item["url"]))
                 elif dispatched and call.name == "web.fetch":
                     budget.page_fetch_attempts += 1
                     budget.pages_fetched_used += int(tool_res.success)
+                    if tool_res.success:
+                        fetched_u = (
+                            tool_res.content.get("url")
+                            if isinstance(tool_res.content, dict)
+                            else None
+                        ) or (call.arguments.get("url") if isinstance(call.arguments, dict) else None)
+                        if fetched_u:
+                            evidence_urls.add(str(fetched_u))
                 elif dispatched and call.name == "code.execute":
                     budget.sandbox_calls_used += 1
                 elif dispatched and matching and matching.source == 'mcp':
@@ -362,6 +412,7 @@ class AgentRuntime:
                     budget.tool_failures_used += 1
 
                 pending_action_id = None
+                pending_action_sig = None
                 requires_conf = bool(tool_res.metadata.get("requires_confirmation"))
 
                 if requires_conf:
@@ -378,6 +429,7 @@ class AgentRuntime:
                             risk=action_risk,
                         )
                         pending_action_id = act.action_id
+                        pending_action_sig = getattr(act, "signature", None)
                         obs_content = (
                             f"[Human Confirmation Required: Action ID '{act.action_id}'. "
                             f"Tool '{call.name}' has side-effects (risk='{action_risk}') and has been staged. "
@@ -385,12 +437,22 @@ class AgentRuntime:
                             "Explain what action was prepared and ask the user to approve or deny using the confirmation buttons.]"
                         )
                     except Exception as act_err:
+                        requires_conf = False
                         logger.warning('Failed to create pending action (%s)', type(act_err).__name__)
                         obs_content = f"Tool '{call.name}' requires confirmation, but action storage is unavailable. Nothing was executed."
                 elif tool_res.success:
                     obs_content = tool_res.as_text()
                 else:
-                    obs_content = f"Tool '{call.name}' failed: {tool_res.error}"
+                    detail_text = ""
+                    if tool_res.content is not None and tool_res.content != "":
+                        if isinstance(tool_res.content, (dict, list)):
+                            detail_text = json.dumps(tool_res.content, default=str, ensure_ascii=False)
+                        else:
+                            detail_text = str(tool_res.content)
+                    if detail_text:
+                        obs_content = f"Tool '{call.name}' failed: {tool_res.error}\n{detail_text}"
+                    else:
+                        obs_content = f"Tool '{call.name}' failed: {tool_res.error}"
 
                 # Enforce Phase 12 Security Hardening:
                 # 1. Output size capping before context injection
@@ -413,6 +475,7 @@ class AgentRuntime:
                         error=sanitize_secrets(tool_res.error),
                         requires_confirmation=requires_conf,
                         action_id=pending_action_id,
+                        action_signature=pending_action_sig,
                     ).to_dict()
                 )
 
@@ -477,6 +540,7 @@ class AgentRuntime:
             input_tokens=total_input_tokens,
             output_tokens=total_output_tokens,
             agent_run_id=agent_run_id,
+            evidence_urls=sorted(evidence_urls),
         )
 
 

@@ -21,6 +21,7 @@ import logging
 from typing import Dict, Any, Optional
 
 from backend.config import settings
+from backend.security.sanitizer import sanitize_secrets
 
 logger = logging.getLogger("zauq.sandbox")
 
@@ -143,7 +144,20 @@ async def execute_code_docker(
     image, ext, container_cmd = _ALLOWED_IMAGES[lang]
 
     semaphore = _get_semaphore()
-    async with semaphore:
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=max(effective_timeout + 5.0, 15.0))
+    except asyncio.TimeoutError:
+        return {
+            "execution_id": exec_id,
+            "success": False,
+            "stdout": "",
+            "stderr": "Sandbox is busy; execution queue timed out.",
+            "exit_code": -1,
+            "execution_time_ms": 0,
+            "timed_out": True,
+            "truncated": False,
+        }
+    try:
         tmp_dir = tempfile.mkdtemp(prefix="zauq_sandbox_", dir=settings.SANDBOX_SPOOL_DIR or None)
         code_file = os.path.join(tmp_dir, f"code.{ext}")
         proc = None
@@ -154,25 +168,36 @@ async def execute_code_docker(
             os.chmod(code_file, 0o444)
             host_code_file = code_file
             if settings.SANDBOX_HOST_SPOOL_DIR:
-                if not settings.SANDBOX_SPOOL_DIR or not os.path.isabs(settings.SANDBOX_HOST_SPOOL_DIR):
+                if (
+                    not settings.SANDBOX_SPOOL_DIR
+                    or not os.path.isabs(settings.SANDBOX_SPOOL_DIR)
+                    or not os.path.isabs(settings.SANDBOX_HOST_SPOOL_DIR)
+                ):
                     raise ValueError('Sandbox spool paths must be explicitly configured and absolute')
                 host_code_file = os.path.join(settings.SANDBOX_HOST_SPOOL_DIR, os.path.basename(tmp_dir), f'code.{ext}')
+            if ":" in host_code_file:
+                raise ValueError('Sandbox spool path cannot contain colons')
 
             docker_bin = _find_docker_binary()
             docker_cmd = [
                 docker_bin, "run", "--rm",
                 "--name", exec_id,
+                "--label", "zauq.sandbox=true",
                 '--pull', 'never',
                 '--log-driver', 'none',
                 "--network", "none",
+                "--ipc", "none",
                 "--memory", "256m",
+                "--memory-swap", "256m",
                 "--cpus", "0.5",
                 "--pids-limit", "50",
+                "--ulimit", "nofile=64:64",
                 "--read-only",
                 "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges",
                 "--user", "65534:65534",
-                "--tmpfs", "/tmp:size=10m,noexec",
+                "--tmpfs", "/tmp:rw,noexec,nosuid,nodev,size=10m",
+                "--tmpfs", "/dev/shm:rw,noexec,nosuid,nodev,size=4m",
                 "-v", f"{host_code_file}:/sandbox/code.{ext}:ro",
                 image,
             ] + container_cmd
@@ -234,13 +259,14 @@ async def execute_code_docker(
             await asyncio.shield(_terminate_execution(proc, exec_id))
             raise
         except Exception as e:
-            logger.error(f"Sandbox exec={exec_id} unexpected error: {e}")
+            safe_err = sanitize_secrets(str(e))
+            logger.error(f"Sandbox exec={exec_id} unexpected error: {safe_err}")
             await _cleanup_container(exec_id)
             return {
                 "execution_id": exec_id,
                 "success": False,
                 "stdout": "",
-                "stderr": f"Docker execution error: {str(e)}",
+                "stderr": f"Docker execution error: {safe_err}",
                 "exit_code": 1,
                 "execution_time_ms": 0,
                 "timed_out": False,
@@ -253,6 +279,8 @@ async def execute_code_docker(
                 shutil.rmtree(tmp_dir, ignore_errors=True)
             except Exception:
                 pass
+    finally:
+        semaphore.release()
 
 
 import httpx
@@ -379,6 +407,38 @@ async def execute_code(
         }
 
 
+async def get_local_sandbox_status() -> Dict[str, Any]:
+    """Returns local Docker daemon availability, limits, and runtime configuration.
+
+    Called directly by sandbox runner_service.py to avoid self-request recursion
+    when SANDBOX_RUNNER_URL is set in shared .env files.
+    """
+    docker_up = await is_docker_available()
+    allowed_unique = sorted(list(set(img for img, _, _ in _ALLOWED_IMAGES.values())))
+    return {
+        "status": "ready" if docker_up else "docker_unavailable",
+        "docker_available": docker_up,
+        "max_concurrency": settings.SANDBOX_MAX_CONCURRENCY,
+        "default_timeout_seconds": settings.SANDBOX_DEFAULT_TIMEOUT_SECONDS,
+        "max_output_chars": settings.SANDBOX_MAX_OUTPUT_CHARS,
+        "auto_code_test_default": settings.AUTO_CODE_TEST_DEFAULT,
+        "auto_code_repair_attempts": settings.AUTO_CODE_REPAIR_ATTEMPTS,
+        "allowed_images": allowed_unique,
+        "security": {
+            "network": "none",
+            "ipc": "none",
+            "cap_drop": "ALL",
+            "no_new_privileges": True,
+            "read_only": True,
+            "memory": "256m",
+            "memory_swap": "256m",
+            "cpus": 0.5,
+            "pids_limit": 50,
+            "user": "65534:65534",
+        },
+    }
+
+
 async def get_sandbox_status() -> Dict[str, Any]:
     """Returns sandbox health, limits, and runtime configuration."""
     runner_url = getattr(settings, "SANDBOX_RUNNER_URL", "") or os.environ.get("SANDBOX_RUNNER_URL", "")
@@ -393,37 +453,21 @@ async def get_sandbox_status() -> Dict[str, Any]:
                 if resp.status_code == 200:
                     status_data = resp.json()
                     status_data["isolated_runner"] = True
-                    status_data["runner_url"] = runner_url
                     return status_data
+                return {
+                    "status": "runner_error",
+                    "docker_available": False,
+                    "isolated_runner": True,
+                    "error": f"Sandbox runner returned HTTP {resp.status_code}",
+                }
         except Exception as e:
-            logger.warning(f"Could not reach sandbox runner at {runner_url}: {e}")
+            safe_err = sanitize_secrets(str(e))
+            logger.warning(f"Could not reach sandbox runner at {runner_url}: {safe_err}")
             return {
                 "status": "runner_unreachable",
                 "docker_available": False,
                 "isolated_runner": True,
-                "runner_url": runner_url,
-                "error": str(e),
+                "error": f"Runner unreachable ({type(e).__name__})",
             }
 
-    docker_up = await is_docker_available()
-    allowed_unique = sorted(list(set(img for img, _, _ in _ALLOWED_IMAGES.values())))
-    return {
-        "status": "ready" if docker_up else "docker_unavailable",
-        "docker_available": docker_up,
-        "max_concurrency": settings.SANDBOX_MAX_CONCURRENCY,
-        "default_timeout_seconds": settings.SANDBOX_DEFAULT_TIMEOUT_SECONDS,
-        "max_output_chars": settings.SANDBOX_MAX_OUTPUT_CHARS,
-        "auto_code_test_default": settings.AUTO_CODE_TEST_DEFAULT,
-        "auto_code_repair_attempts": settings.AUTO_CODE_REPAIR_ATTEMPTS,
-        "allowed_images": allowed_unique,
-        "security": {
-            "network": "none",
-            "cap_drop": "ALL",
-            "no_new_privileges": True,
-            "read_only": True,
-            "memory": "256m",
-            "cpus": 0.5,
-            "pids_limit": 50,
-            "user": "65534:65534",
-        },
-    }
+    return await get_local_sandbox_status()

@@ -15,13 +15,25 @@ logger = logging.getLogger("zauq.mcp.config")
 _ENV_VAR_PATTERN = re.compile(r"\$(?:\{([A-Za-z0-9_]+)(?::-([^}]*))?\}|([A-Za-z0-9_]+))")
 
 
+_BLOCKED_ENV_INTERPOLATION = frozenset({
+    "INTERNAL_API_KEY",
+    "ADMIN_API_KEY",
+    "SUPABASE_KEY",
+    "DISCORD_BOT_TOKEN",
+})
+
+
 def interpolate_env_vars(val: Any) -> Any:
     """Recursively replace environment variable references in strings, dicts, and lists."""
     if isinstance(val, str):
         def _replace(match: re.Match) -> str:
             var_name = match.group(1) or match.group(3)
             default_val = match.group(2) if match.group(2) is not None else ""
-            return os.getenv(var_name, default_val)
+            if var_name in _BLOCKED_ENV_INTERPOLATION:
+                logger.warning("Blocked interpolation of protected backend secret '%s' in MCP config.", var_name)
+                return ""
+            env_val = os.getenv(var_name)
+            return env_val if (env_val is not None and env_val != "") else default_val
         return _ENV_VAR_PATTERN.sub(_replace, val)
     elif isinstance(val, dict):
         return {k: interpolate_env_vars(v) for k, v in val.items()}

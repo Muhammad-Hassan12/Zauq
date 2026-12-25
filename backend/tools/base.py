@@ -53,7 +53,11 @@ class ToolResult:
         """
         if not self.success:
             return f"[Tool Error: {self.error}]"
-        text = str(self.content) if self.content is not None else ""
+        if isinstance(self.content, (dict, list)):
+            import json
+            text = json.dumps(self.content, default=str, ensure_ascii=False)
+        else:
+            text = str(self.content) if self.content is not None else ""
         if len(text) > max_chars:
             text = text[:max_chars] + f"\n[...truncated at {max_chars} chars]"
         return text

@@ -30,7 +30,9 @@ class AuthMiddleware(BaseHTTPMiddleware):
             return JSONResponse(status_code=503, content={'detail':'Internal authentication is not configured.'})
 
         token = request.headers.get("X-Zauq-Token", "")
-        if not token or not hmac.compare_digest(token, settings.INTERNAL_API_KEY):
+        if not token or not hmac.compare_digest(
+            token.encode("utf-8"), settings.INTERNAL_API_KEY.encode("utf-8")
+        ):
             logger.warning(
                 f"Unauthorized request to {request.url.path} "
                 f"from {request.client.host if request.client else 'unknown'}"

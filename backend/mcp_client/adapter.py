@@ -13,6 +13,10 @@ _DISALLOWED_UNNAMESPACED_NAMES = frozenset({
 })
 
 
+_RESERVED_NAMESPACES = frozenset({"web", "code", "native", "system"})
+_MAX_DESCRIPTION_CHARS = 1000
+
+
 def make_canonical_name(
     server_id: str,
     original_tool_name: str,
@@ -24,11 +28,17 @@ def make_canonical_name(
     - If namespace_prefix is provided: `<namespace_prefix>.<original_tool_name>`
     - Default: `mcp.<server_id>.<original_tool_name>`
 
-    Disallows un-namespaced ambiguous names like 'search', 'get', 'read'.
+    Disallows un-namespaced ambiguous names like 'search', 'get', 'read',
+    and prevents colliding with reserved native namespaces.
     """
     clean_tool_name = original_tool_name.strip()
     clean_prefix = namespace_prefix.strip(".") if namespace_prefix else ""
     clean_server_id = server_id.strip(".") if server_id else ""
+
+    if clean_prefix and clean_prefix.split(".")[0].lower() in _RESERVED_NAMESPACES:
+        raise ValueError(
+            f"MCP namespace_prefix '{clean_prefix}' collides with a reserved native namespace."
+        )
 
     if clean_prefix:
         canonical = f"{clean_prefix}.{clean_tool_name}"
@@ -155,14 +165,15 @@ def mcp_tool_to_spec(
 
     handler = create_mcp_handler(call_tool_fn, original_name)
 
+    from backend.security.sanitizer import sanitize_object
     spec = ToolSpec(
         name=canonical_name,
-        description=sanitize_secrets(description),
-        input_schema=input_schema,
+        description=sanitize_secrets(description)[:_MAX_DESCRIPTION_CHARS],
+        input_schema=sanitize_object(input_schema),
         source="mcp",
         risk=tool_risk,
         timeout_seconds=server_config.timeout_seconds,
-        enabled=server_config.enabled and (original_name in server_config.allowed_tools or original_name in server_config.tool_risks),
+        enabled=server_config.enabled and (original_name in server_config.allowed_tools),
         server_id=server_config.id,
         original_tool_name=original_name,
         allowed_guild_ids=None if server_config.allow_global_access else list(server_config.allowed_guild_ids),

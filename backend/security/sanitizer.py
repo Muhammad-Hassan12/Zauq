@@ -14,23 +14,35 @@ from backend.config import settings
 # Generic regex patterns for common API keys and tokens
 _SECRET_PATTERNS = [
     # Google AI Studio / Gemini API keys (starts with AIzaSy)
-    re.compile(r"AIzaSy[A-Za-z0-9_-]{33}"),
+    re.compile(r"AIzaSy[A-Za-z0-9_-]{24,}"),
     # OpenAI, Anthropic, DeepSeek, and generic sk- keys
     re.compile(r"sk-(?:ant-)?[A-Za-z0-9_-]{20,}"),
     # GitHub personal access and fine-grained tokens
     re.compile(r"gh[pousr]_[A-Za-z0-9]{36,}"),
     # Supabase / JWT tokens
     re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
-    # Bearer tokens (captures the token itself)
-    re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*"),
 ]
 
-# Sensitive dictionary keys that should always have their values redacted
+_BEARER_PATTERN = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*")
+_URL_QUERY_SECRET_PATTERN = re.compile(
+    r"(?i)([?&](?:key|api_key|apikey|token|access_token)=)[^&\s\"'<>]+"
+)
+
+# Delimiter-aware sensitive dictionary keys (avoids false positives on 'author', 'authors', 'max_tokens', 'tokens')
 _SENSITIVE_KEY_PATTERN = re.compile(
+    r"(?i)(?:^|[_-])("
+    r"api[_-]?key|secret|password|passwd|authorization|private[_-]?key|"
+    r"access[_-]?token|refresh[_-]?token|auth[_-]?token|bearer[_-]?token|"
+    r"id[_-]?token|session[_-]?token|bot[_-]?token|token|auth"
+    r")(?:$|[_-])"
+)
+
+_ENV_SECRET_PATTERN = re.compile(
     r"(?i)(api[_-]?key|secret|token|password|auth|authorization|private[_-]?key)"
 )
 
 _REPLACEMENT = "[REDACTED_SECRET]"
+_MAX_SANITIZE_DEPTH = 32
 
 
 def _get_configured_secrets() -> Set[str]:
@@ -38,17 +50,20 @@ def _get_configured_secrets() -> Set[str]:
     secrets = set()
 
     # Settings fields known to hold secrets
-    known_fields = [
+    known_fields = (
         "SERPER_API_KEY",
         "GEMINI_API_KEY",
         "SUPABASE_KEY",
         "DO_MODEL_ACCESS_KEY",
         "INTERNAL_API_KEY",
+        "ADMIN_API_KEY",
         "DISCORD_BOT_TOKEN",
         "ANTHROPIC_API_KEY",
         "QWEN_API_KEY",
         "DEEPSEEK_API_KEY",
-    ]
+        "KAGGLE_API_KEY",
+        "JINA_API_KEY",
+    )
 
     for field in known_fields:
         val = getattr(settings, field, None)
@@ -57,7 +72,7 @@ def _get_configured_secrets() -> Set[str]:
 
     # Environment variables with sensitive names
     for env_name, env_val in os.environ.items():
-        if _SENSITIVE_KEY_PATTERN.search(env_name):
+        if _ENV_SECRET_PATTERN.search(env_name):
             if env_val and len(env_val.strip()) >= 6:
                 secrets.add(env_val.strip())
 
@@ -81,34 +96,35 @@ def sanitize_secrets(text: str) -> str:
             sanitized = sanitized.replace(sec, _REPLACEMENT)
 
     # 2. Pattern-based redaction for token formats
-    # Bearer token regex replacement
-    sanitized = re.sub(r"(?i)\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*", rf"\g<1>{_REPLACEMENT}", sanitized)
+    sanitized = _BEARER_PATTERN.sub(rf"\g<1>{_REPLACEMENT}", sanitized)
+    sanitized = _URL_QUERY_SECRET_PATTERN.sub(rf"\g<1>{_REPLACEMENT}", sanitized)
 
-    # Other secret patterns
     for pat in _SECRET_PATTERNS:
-        if pat.pattern.startswith("(?i)\\b(Bearer"):
-            continue
         sanitized = pat.sub(_REPLACEMENT, sanitized)
 
     return sanitized
 
 
-def sanitize_object(data: Any) -> Any:
+def sanitize_object(data: Any, _depth: int = 0) -> Any:
     """Recursively scrub secrets from nested dicts, lists, and primitives."""
+    if _depth > _MAX_SANITIZE_DEPTH:
+        return "[TRUNCATED_DEPTH]"
     if isinstance(data, str):
         return sanitize_secrets(data)
     elif isinstance(data, dict):
-        cleaned: dict[str, Any] = {}
+        cleaned: dict[Any, Any] = {}
         for k, v in data.items():
-            if _SENSITIVE_KEY_PATTERN.search(str(k)):
-                cleaned[k] = _REPLACEMENT
+            key_str = str(k)
+            safe_key = sanitize_secrets(k) if isinstance(k, str) else k
+            if _SENSITIVE_KEY_PATTERN.search(key_str):
+                cleaned[safe_key] = _REPLACEMENT
             else:
-                cleaned[k] = sanitize_object(v)
+                cleaned[safe_key] = sanitize_object(v, _depth + 1)
         return cleaned
     elif isinstance(data, list):
-        return [sanitize_object(item) for item in data]
+        return [sanitize_object(item, _depth + 1) for item in data]
     elif isinstance(data, tuple):
-        return tuple(sanitize_object(item) for item in data)
+        return tuple(sanitize_object(item, _depth + 1) for item in data)
     elif isinstance(data, set):
-        return {sanitize_object(item) for item in data}
+        return {sanitize_object(item, _depth + 1) for item in data}
     return data

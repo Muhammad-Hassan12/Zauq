@@ -16,7 +16,7 @@ The bot/backend may send the prompt, relevant history, configured persona, retri
 | --- | --- |
 | Model inference | Gemini, Anthropic, Alibaba Qwen, DeepSeek, DigitalOcean, or the configured Ollama/Kaggle endpoint; prompt/context and supported media |
 | Fallback, background & media preprocessing | Gemini OCR, fallback, auxiliary moderation/memory extraction (`AUXILIARY_MODEL`, defaulting to `GEMINI_FALLBACK_MODEL`), or the configured audio transcription service; media or associated prompt |
-| Tier-3 remote worker | Operator/admin-configured HTTPS tunnel URLs (`channel`, `server`, or `.env` scope) receive chat prompts when Tier 3 is selected; optional `KAGGLE_API_KEY` bearer header authenticates worker calls |
+| Tier-3 remote worker | Operator/admin-configured HTTPS tunnel URLs (`channel`, `server`, or `.env` scope) receive chat prompts when Tier 3 is selected; optional `KAGGLE_API_KEY` bearer header is forwarded only to trusted origins (`TIER3_ALLOWED_HOSTS`, matching `KAGGLE_TUNNEL_URL`, or owner-configured dynamic HTTPS tunnels) |
 | Research | Serper receives search queries (never appended attachment text); the free public arXiv Atom API receives `category:arxiv` queries/IDs when hybrid mode is enabled; Jina Reader receives requested public URLs; target websites receive direct fetch requests; the configured Gemini fallback model may receive borderline prompts for the optional search-gate classifier or deep-research query planner |
 | MCP | Operator-configured external servers receive tool arguments and return results; approved actions may change external data |
 | Voice/media | TTS and image-generation services receive text/prompts and other request data required by the feature |
@@ -42,7 +42,7 @@ Secrets are scrubbed from model-visible tool results, final text, previews and g
 
 ## User controls
 
-`/memory list` and `/memory delete id:<prefix>` let you inspect and delete individual episodic-memory rows owned by your Discord user ID. `/forget` deletes all existing episodic-memory rows associated with your Discord user ID. Neither deletes Discord messages, server/global lore, metrics, XP, reminders, moderation records, already submitted provider data or backups. They do not permanently opt you out of future memory extraction; later conversations can create new facts, and already-running extraction jobs may need operator attention.
+`/memory list` and `/memory delete id:<prefix>` let you inspect and delete individual episodic-memory rows owned by your Discord user ID. `/forget` uses the dedicated self-service endpoint (`DELETE /api/memory/purge`) to delete all existing episodic-memory rows associated with your Discord user ID. Neither deletes Discord messages, server/global lore, metrics, XP, reminders, moderation records, already submitted provider data or backups. They do not permanently opt you out of future memory extraction; later conversations can create new facts, and already-running extraction jobs may need operator attention.
 
 `/privacy` gives a brief disclosure. `/model status` and `/agent status` show configuration, and approval previews let the initiating user or a Discord administrator review, approve or deny mutating actions. Do not approve an action you do not understand; large argument payloads can be downloaded using **Review arguments**.
 

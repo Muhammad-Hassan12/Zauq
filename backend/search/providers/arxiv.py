@@ -29,7 +29,7 @@ _ARXIV_ID_PATTERNS = (
     re.compile(r"arxiv\.org/(?:abs|pdf|html)/(\d{4}\.\d{4,5}(?:v\d+)?)(?:\.pdf)?", re.IGNORECASE),
     re.compile(r"arxiv\.org/(?:abs|pdf|html)/([a-z\-]+/\d{7}(?:v\d+)?)(?:\.pdf)?", re.IGNORECASE),
     re.compile(r"\barxiv\s*:\s*(\d{4}\.\d{4,5}(?:v\d+)?)\b", re.IGNORECASE),
-    re.compile(r"\b(\d{4}\.\d{4,5}(?:v\d+)?)\b"),
+    re.compile(r"\b((?:0[7-9]|[1-3]\d)(?:0[1-9]|1[0-2])\.\d{4,5}(?:v\d+)?)\b"),
 )
 
 _CONVERSATIONAL_OR_RANKING = re.compile(
@@ -170,7 +170,8 @@ class ArxivProvider:
         terms = [t for t in raw_terms if t.lower() not in _ARXIV_STOP_WORDS]
         if not terms:
             terms = raw_terms
-        search_q = " AND ".join(f"all:{t}" for t in terms[:8]) if terms else f"all:{cleaned}"
+        safe_fallback = re.sub(r"[^\w\s-]", " ", cleaned).strip()
+        search_q = " AND ".join(f"all:{t}" for t in terms[:8]) if terms else f"all:{safe_fallback}"
         sort_by = "submittedDate" if freshness in ("day", "week", "month", "year") else "relevance"
         return {
             "search_query": search_q,
@@ -199,19 +200,36 @@ class ArxivProvider:
         _last_request_ts = time.monotonic()
 
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=True, headers={"User-Agent": _USER_AGENT}) as client:
-                res = await client.get(url)
-                if res.status_code != 200:
-                    logger.warning(f"arXiv API returned HTTP {res.status_code}")
-                    return SearchResponse(
-                        query=query,
-                        results=[],
-                        category="arxiv",
-                        provider="arxiv",
-                        error=f"arXiv API returned HTTP {res.status_code}",
-                        search_calls=0,
-                    )
-                resp = parse_arxiv_atom(res.text, query=query, max_results=n)
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=False, headers={"User-Agent": _USER_AGENT}) as client:
+                async with client.stream("GET", url) as res:
+                    if res.status_code != 200:
+                        logger.warning(f"arXiv API returned HTTP {res.status_code}")
+                        return SearchResponse(
+                            query=query,
+                            results=[],
+                            category="arxiv",
+                            provider="arxiv",
+                            error=f"arXiv API returned HTTP {res.status_code}",
+                            search_calls=0,
+                        )
+                    chunks: list[bytes] = []
+                    total = 0
+                    max_xml_bytes = 1_000_000
+                    async for chunk in res.aiter_bytes():
+                        remaining = max_xml_bytes - total
+                        if remaining <= 0:
+                            return SearchResponse(
+                                query=query,
+                                results=[],
+                                category="arxiv",
+                                provider="arxiv",
+                                error="arXiv response exceeded size limit",
+                                search_calls=0,
+                            )
+                        chunks.append(chunk[:remaining])
+                        total += min(len(chunk), remaining)
+                    xml_text = b"".join(chunks).decode("utf-8", errors="replace")
+                resp = parse_arxiv_atom(xml_text, query=query, max_results=n)
                 logger.info(f"arXiv search ok: results={len(resp.results)}")
                 return resp
         except Exception as exc:

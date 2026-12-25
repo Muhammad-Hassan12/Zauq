@@ -35,6 +35,14 @@ def _clean_schema_for_gemini(schema: Dict[str, Any]) -> Dict[str, Any]:
     return cleaned
 
 
+_GEMINI_JSON_SCHEMA_KEYS = frozenset({
+    "$defs", "$ref", "anyOf", "oneOf", "allOf", "additionalProperties", "const",
+    "default", "examples", "minLength", "maxLength", "exclusiveMinimum",
+    "exclusiveMaximum", "multipleOf", "uniqueItems", "patternProperties",
+    "$comment", "if", "then", "else",
+})
+
+
 def to_gemini_tools(specs: List[Union[ToolSpec, Dict[str, Any]]]) -> List[Dict[str, Any]]:
     """Converts a list of ToolSpecs or dict specs into Gemini functionDeclarations format."""
     declarations = []
@@ -45,14 +53,14 @@ def to_gemini_tools(specs: List[Union[ToolSpec, Dict[str, Any]]]) -> List[Dict[s
             schema = spec.input_schema
         else:
             raw_name = spec.get("name", "")
-            name = canonical_to_alias(raw_name) if "." in raw_name else raw_name
+            name = canonical_to_alias(raw_name) if raw_name else raw_name
             desc = spec.get("description", "")
             schema = spec.get("input_schema") or spec.get("parameters") or {}
 
         import copy
         def needs_json_schema(value):
             if isinstance(value, dict):
-                return any(k in ('$defs', '$ref', 'anyOf', 'oneOf', 'allOf', 'additionalProperties', 'const') or (k == 'type' and isinstance(v, list)) or needs_json_schema(v) for k,v in value.items())
+                return any(k in _GEMINI_JSON_SCHEMA_KEYS or (k == 'type' and isinstance(v, list)) or needs_json_schema(v) for k,v in value.items())
             return isinstance(value, list) and any(needs_json_schema(v) for v in value)
         parameter = {'parametersJsonSchema': copy.deepcopy(schema)} if needs_json_schema(schema) else {'parameters': _clean_schema_for_gemini(schema)}
         declarations.append({
@@ -74,7 +82,7 @@ def to_anthropic_tools(specs: List[Union[ToolSpec, Dict[str, Any]]]) -> List[Dic
             schema = spec.input_schema
         else:
             raw_name = spec.get("name", "")
-            name = canonical_to_alias(raw_name) if "." in raw_name else raw_name
+            name = canonical_to_alias(raw_name) if raw_name else raw_name
             desc = spec.get("description", "")
             schema = spec.get("input_schema") or spec.get("parameters") or {"type": "object"}
 
@@ -96,7 +104,7 @@ def to_openai_tools(specs: List[Union[ToolSpec, Dict[str, Any]]]) -> List[Dict[s
             schema = spec.input_schema
         else:
             raw_name = spec.get("name", "")
-            name = canonical_to_alias(raw_name) if "." in raw_name else raw_name
+            name = canonical_to_alias(raw_name) if raw_name else raw_name
             desc = spec.get("description", "")
             schema = spec.get("input_schema") or spec.get("parameters") or {"type": "object"}
 

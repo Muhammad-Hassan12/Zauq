@@ -3,7 +3,7 @@ import httpx
 from discord import app_commands
 from discord.ext import commands
 from backend.config import settings
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 CATEGORY_ICONS = {
     "all": "🌐",
@@ -89,7 +89,7 @@ def _build_search_embed(query: str, cat_val: str, deep: bool, data: dict) -> tup
     if tools_used:
         footer_parts.append(f"Tools: {' → '.join(tools_used)}")
     footer_parts.append(f"{provider} ({model})")
-    embed.set_footer(text=" • ".join(footer_parts)[:2048])
+    embed.set_footer(text=" • ".join(footer_parts)[:1024])
     return embed, chunks[1:]
 
 
@@ -129,7 +129,7 @@ async def _run_search_request(
     async with api_client(timeout=180.0) as client:
         res = await client.post(f"{BACKEND_URL}/api/chat", json=payload)
         if res.status_code != 200:
-            return res.status_code, res.text
+            return res.status_code, format_backend_error(res)
         return 200, res.json()
 
 
@@ -151,11 +151,22 @@ class SearchFollowUpView(discord.ui.View):
         self.category = category
         self.deep = deep
         self.sources = sources or []
+        self.message = None
 
         if self.deep:
             self.remove_item(self.dig_deeper_button)
         if not self.sources:
             self.remove_item(self.sources_button)
+
+    async def on_timeout(self):
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
 
     def _is_authorized(self, interaction: discord.Interaction) -> bool:
         if str(interaction.user.id) == self.initiator_id:
@@ -219,6 +230,7 @@ class SearchFollowUpView(discord.ui.View):
                 sources=sources,
             )
             await followup_msg.edit(content=None, embed=embed, view=new_view)
+            new_view.message = followup_msg
             for chunk in overflow:
                 for piece in _split_markdown_safe(chunk, 1900):
                     await interaction.followup.send(content=piece)
@@ -254,6 +266,7 @@ class SearchFollowUpView(discord.ui.View):
                 sources=sources,
             )
             await followup_msg.edit(content=None, embed=embed, view=new_view)
+            new_view.message = followup_msg
             for chunk in overflow:
                 for piece in _split_markdown_safe(chunk, 1900):
                     await interaction.followup.send(content=piece)
@@ -314,7 +327,7 @@ class SearchSlash(commands.Cog):
                 deep=deep,
                 sources=sources,
             )
-            await interaction.followup.send(embed=embed, view=view)
+            view.message = await interaction.followup.send(embed=embed, view=view, wait=True)
 
             for chunk in overflow:
                 for piece in _split_markdown_safe(chunk, 1900):

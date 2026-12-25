@@ -11,7 +11,7 @@ from html.parser import HTMLParser
 import httpx
 
 from backend.config import settings
-from backend.search.cache import fetch_cache
+from backend.search.cache import SearchCache, fetch_cache
 from backend.search.models import FetchResult
 from backend.security.ssrf import (
     is_safe_ip_address,
@@ -30,6 +30,7 @@ _jina_consecutive_failures: int = 0
 _jina_open_until: float = 0.0
 
 _NEGATIVE_CACHE_TTL_SECONDS = 60
+_neg_fetch_cache = SearchCache(max_entries=256)
 
 
 def _get_semaphore() -> asyncio.Semaphore:
@@ -208,20 +209,27 @@ async def _bounded_get_bytes(
     allow_compression: bool = False,
     user_agent: str | None = None,
     extra_headers: dict[str, str] | None = None,
+    max_bytes: int | None = None,
 ) -> tuple[int, dict, bytes]:
-    """Resolve once, validate every IP is public, connect with pinned Host/SNI, and cap bytes.
+    """Perform one SSRF-pinned HTTP GET without implicit redirects or proxies.
 
-    Iterates through validated public IPs on connect failures (e.g., IPv6 unreachable on IPv4 host).
+    Connects strictly to validated public IP(s) while preserving Host and TLS SNI
+    so DNS rebinding cannot redirect outbound traffic to internal/private networks.
+    Tries subsequent validated IPs on connect failure (e.g., unreachable IPv6 route).
     Proxy environment variables cannot bypass this transport boundary.
     """
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
         raise ValueError("Invalid public URL")
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    ascii_host = parsed.hostname.encode("idna").decode("ascii")
+    formatted_host = f"[{ascii_host}]" if ":" in ascii_host else ascii_host
+    default_port = 443 if parsed.scheme.lower() == "https" else 80
+    host_header = f"{formatted_host}:{port}" if port != default_port else formatted_host
     ips = await asyncio.to_thread(resolve_and_validate_public_ips, parsed.hostname, port)
 
     headers = {
-        "Host": parsed.netloc,
+        "Host": host_header,
         "User-Agent": user_agent or _USER_AGENT,
         "Accept-Encoding": "gzip, deflate, identity" if allow_compression else "identity",
     }
@@ -238,7 +246,7 @@ async def _bounded_get_bytes(
         target = httpx.URL(url).copy_with(host=ip)
         try:
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False, verify=True) as client:
-                async with client.stream("GET", target, headers=headers, extensions={"sni_hostname": parsed.hostname}) as response:
+                async with client.stream("GET", target, headers=headers, extensions={"sni_hostname": ascii_host}) as response:
                     if response.status_code != 200:
                         return response.status_code, dict(response.headers), b""
                     encoding = response.headers.get("content-encoding", "identity").lower().strip()
@@ -248,9 +256,9 @@ async def _bounded_get_bytes(
                     elif encoding not in ("identity", "", "gzip", "x-gzip", "deflate"):
                         raise ValueError("Compressed downloads are not accepted")
                     content_type = response.headers.get("content-type", "")
-                    if _is_binary_content_type(content_type):
+                    if max_bytes is None and _is_binary_content_type(content_type):
                         raise ValueError(f"Unsupported binary content-type: {content_type.split(';', 1)[0]}")
-                    limit = min(max(settings.WEB_FETCH_MAX_BYTES, 1), 2000000)
+                    limit = max(1, int(max_bytes)) if max_bytes is not None else min(max(settings.WEB_FETCH_MAX_BYTES, 1), 2000000)
                     length = response.headers.get("content-length")
                     if length and length.isdigit() and int(length) > limit:
                         raise ValueError("Download exceeds byte limit")
@@ -360,7 +368,7 @@ async def _fetch_direct(url: str, max_chars: int) -> tuple[str | None, str, str]
     """
     current_url = url
     try:
-        for _ in range(3):  # max 3 redirects, each re-validated asynchronously
+        for _ in range(4):  # max 3 redirects + final 200, each re-validated asynchronously
             if not await is_safe_public_url_async(current_url):
                 logger.warning(f"Direct fetch blocked SSRF redirect to '{current_url}'")
                 return None, "blocked", ""
@@ -438,7 +446,7 @@ async def fetch_url(
                 content_type=cached.content_type,
                 from_cache=True,
             )
-    neg_cached = fetch_cache.get(f"neg:{cache_key}", ttl=_NEGATIVE_CACHE_TTL_SECONDS)
+    neg_cached = _neg_fetch_cache.get(cache_key, ttl=_NEGATIVE_CACHE_TTL_SECONDS)
     if isinstance(neg_cached, FetchResult):
         return FetchResult(
             url=url,
@@ -449,9 +457,11 @@ async def fetch_url(
         )
 
     sem = _get_semaphore()
+    cache_fetch_cap = max(max_chars, 30000)
+    parsed_host = (urllib.parse.urlsplit(url).hostname or "").lower()
     async with sem:
-        # Fast-path for arXiv paper URLs (abs/pdf/html) when enabled
-        if "arxiv.org/" in url.lower() and getattr(settings, "SEARCH_ENABLE_NATIVE_ARXIV", True):
+        # Fast-path for genuine arXiv paper URLs (hostname check prevents substring hijack)
+        if parsed_host in ("arxiv.org", "www.arxiv.org", "export.arxiv.org") and getattr(settings, "SEARCH_ENABLE_NATIVE_ARXIV", True):
             from backend.search.providers.arxiv import arxiv_provider, extract_arxiv_id
             if extract_arxiv_id(url):
                 paper_md = await arxiv_provider.fetch_paper_markdown(url)
@@ -461,24 +471,24 @@ async def fetch_url(
                         fetch_cache.set(cache_key, FetchResult(url=url, success=True, content=paper_md, method="arxiv", content_type="text/markdown"))
                     return res
 
-        # Try Jina first (if circuit breaker closed)
-        jina_text, _jina_err = await _fetch_via_jina(url, max_chars)
+        # Try Jina first (if circuit breaker closed); fetch up to cache_fetch_cap so quick fetches don't poison deep research cache
+        jina_text, _jina_err = await _fetch_via_jina(url, cache_fetch_cap)
         if jina_text:
-            res = FetchResult(url=url, success=True, content=jina_text, method="jina", content_type="text/markdown")
+            full_res = FetchResult(url=url, success=True, content=jina_text, method="jina", content_type="text/markdown")
             if cache_ttl > 0:
-                fetch_cache.set(cache_key, res)
-            return res
+                fetch_cache.set(cache_key, full_res)
+            return FetchResult(url=url, success=True, content=jina_text[:max_chars], method="jina", content_type="text/markdown")
 
         # Fallback: direct HTTP (HTML / PDF)
-        direct_text, method, ct = await _fetch_direct(url, max_chars)
+        direct_text, method, ct = await _fetch_direct(url, cache_fetch_cap)
         if direct_text:
-            res = FetchResult(url=url, success=True, content=direct_text, method=method, content_type=ct)
+            full_res = FetchResult(url=url, success=True, content=direct_text, method=method, content_type=ct)
             if cache_ttl > 0:
-                fetch_cache.set(cache_key, res)
-            return res
+                fetch_cache.set(cache_key, full_res)
+            return FetchResult(url=url, success=True, content=direct_text[:max_chars], method=method, content_type=ct)
 
     fail_res = FetchResult(url=url, success=False, error="All fetch methods failed", method=method)
-    fetch_cache.set(f"neg:{cache_key}", fail_res)
+    _neg_fetch_cache.set(cache_key, fail_res)
     return fail_res
 
 

@@ -3,7 +3,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from backend.config import settings
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 class ModerationSlash(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -12,23 +12,23 @@ class ModerationSlash(commands.Cog):
     mod_group = app_commands.Group(name="moderation", description="Configure AI content moderation settings")
 
     @mod_group.command(name="enable", description="Enable or disable AI content moderation for this server")
+    @app_commands.guild_only()
     @app_commands.describe(status="Choose True to enable, False to disable")
     @app_commands.checks.has_permissions(administrator=True)
     async def toggle_mod(self, interaction: discord.Interaction, status: bool):
         await interaction.response.defer(thinking=True, ephemeral=True)
-        guild_id = str(interaction.guild_id) if interaction.guild_id else "global"
+        guild_id = str(interaction.guild_id)
 
         payload = {
             "guild_id": guild_id,
             "enabled": status,
-            "sensitivity": "medium"
         }
 
         try:
-            async with api_client(timeout=10.0) as client:
+            async with api_client(timeout=10.0, admin=True) as client:
                 res = await client.post(f"{BACKEND_URL}/api/moderation/settings", json=payload)
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Error updating moderation: {res.text}", ephemeral=True)
+                    await interaction.followup.send(f"⚠️ Error updating moderation: {format_backend_error(res)}", ephemeral=True)
                     return
 
                 status_str = "ENABLED 🛡️" if status else "DISABLED ⚪"
@@ -43,6 +43,7 @@ class ModerationSlash(commands.Cog):
             await interaction.followup.send(f"❌ Error updating moderation: {e}", ephemeral=True)
 
     @mod_group.command(name="sensitivity", description="Set AI moderation sensitivity level")
+    @app_commands.guild_only()
     @app_commands.describe(level="Choose sensitivity: low, medium, high")
     @app_commands.choices(
         level=[
@@ -54,7 +55,7 @@ class ModerationSlash(commands.Cog):
     @app_commands.checks.has_permissions(administrator=True)
     async def set_sensitivity(self, interaction: discord.Interaction, level: app_commands.Choice[str]):
         await interaction.response.defer(thinking=True, ephemeral=True)
-        guild_id = str(interaction.guild_id) if interaction.guild_id else "global"
+        guild_id = str(interaction.guild_id)
 
         payload = {
             "guild_id": guild_id,
@@ -63,10 +64,10 @@ class ModerationSlash(commands.Cog):
         }
 
         try:
-            async with api_client(timeout=10.0) as client:
+            async with api_client(timeout=10.0, admin=True) as client:
                 res = await client.post(f"{BACKEND_URL}/api/moderation/settings", json=payload)
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Error updating sensitivity: {res.text}", ephemeral=True)
+                    await interaction.followup.send(f"⚠️ Error updating sensitivity: {format_backend_error(res)}", ephemeral=True)
                     return
 
                 embed = discord.Embed(
@@ -80,16 +81,17 @@ class ModerationSlash(commands.Cog):
             await interaction.followup.send(f"❌ Error updating sensitivity: {e}", ephemeral=True)
 
     @mod_group.command(name="log", description="View recent moderation log entries for this server")
+    @app_commands.guild_only()
     @app_commands.checks.has_permissions(administrator=True)
     async def view_log(self, interaction: discord.Interaction):
         await interaction.response.defer(thinking=True, ephemeral=True)
-        guild_id = str(interaction.guild_id) if interaction.guild_id else "global"
+        guild_id = str(interaction.guild_id)
 
         try:
-            async with api_client(timeout=10.0) as client:
-                res = await client.get(f"{BACKEND_URL}/api/moderation/log?guild_id={guild_id}")
+            async with api_client(timeout=10.0, admin=True) as client:
+                res = await client.get(f"{BACKEND_URL}/api/moderation/log", params={"guild_id": guild_id})
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Error fetching moderation logs: {res.text}", ephemeral=True)
+                    await interaction.followup.send(f"⚠️ Error fetching moderation logs: {format_backend_error(res)}", ephemeral=True)
                     return
 
                 logs = res.json().get("logs", [])

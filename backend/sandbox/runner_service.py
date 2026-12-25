@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 
 from backend.config import settings
 from backend.version import ZAUQ_VERSION
-from backend.sandbox.code_runner import execute_code_docker, get_sandbox_status
+from backend.sandbox.code_runner import execute_code_docker, get_local_sandbox_status
 
 logger = logging.getLogger("zauq.sandbox.runner")
 
@@ -52,7 +52,9 @@ def verify_internal_auth(
         if len(parts) == 2 and parts[0].lower() == "bearer":
             token = parts[1]
 
-    if not token or not hmac.compare_digest(token, expected_key):
+    if not token or not hmac.compare_digest(
+        token.encode("utf-8"), expected_key.encode("utf-8")
+    ):
         raise HTTPException(
             status_code=401,
             detail="Unauthorized: Invalid or missing internal authentication token.",
@@ -68,7 +70,7 @@ async def health_check():
 @app.get("/status")
 async def runner_status(auth: None = Depends(verify_internal_auth)):
     """Returns Docker daemon availability and sandbox limits."""
-    return await get_sandbox_status()
+    return await get_local_sandbox_status()
 
 
 @app.post("/execute")

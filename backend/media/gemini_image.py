@@ -1,38 +1,53 @@
 import base64
+import re
 import httpx
 from typing import Optional
 from backend.config import settings
 
+_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+
+
 class GeminiImageClient:
     def __init__(self, api_key: Optional[str] = None):
-        self.api_key = api_key or settings.GEMINI_API_KEY
+        self.api_key = api_key
+
+    def _headers(self) -> dict[str, str]:
+        api_key = self.api_key or settings.GEMINI_API_KEY
+        if not api_key:
+            raise ValueError("GEMINI_API_KEY is not configured.")
+        return {
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        }
 
     async def generate_image(self, prompt: str, model_name: str = "gemini-3.1-flash-image") -> bytes:
-        if not self.api_key:
-            raise ValueError("GEMINI_API_KEY is not configured.")
+        headers = self._headers()
+        clean_model = (model_name or "gemini-3.1-flash-image").strip()
+        if not _MODEL_NAME_RE.fullmatch(clean_model):
+            raise ValueError("Invalid image model name.")
 
         # If model is imagen endpoint
-        if "imagen" in model_name.lower():
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateImages?key={self.api_key}"
+        if "imagen" in clean_model.lower():
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateImages"
             payload = {
                 "prompt": prompt,
                 "numberOfImages": 1,
                 "outputMimeType": "image/png",
                 "aspectRatio": "1:1"
             }
-            async with httpx.AsyncClient(timeout=45.0) as client:
-                res = await client.post(url, json=payload)
+            async with httpx.AsyncClient(timeout=45.0, trust_env=False) as client:
+                res = await client.post(url, headers=headers, json=payload)
                 if res.status_code != 200:
-                    raise RuntimeError(f"Imagen API Error ({res.status_code}): {res.text}")
+                    raise RuntimeError(f"Imagen API Error (HTTP {res.status_code})")
                 data = res.json()
                 try:
                     b64_data = data["generatedImages"][0]["image"]["imageBytes"]
                     return base64.b64decode(b64_data)
-                except (KeyError, IndexError) as e:
-                    raise RuntimeError(f"Unexpected response structure from Imagen API: {data}")
+                except (KeyError, IndexError):
+                    raise RuntimeError("Unexpected response structure from Imagen API.")
 
         # Native Gemini multimodal image generation (gemini-3.1-flash-image / Nano Banana)
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={self.api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}:generateContent"
         payload = {
             "contents": [
                 {
@@ -44,18 +59,17 @@ class GeminiImageClient:
             }
         }
 
-        async with httpx.AsyncClient(timeout=45.0) as client:
-            res = await client.post(url, json=payload)
+        async with httpx.AsyncClient(timeout=45.0, trust_env=False) as client:
+            res = await client.post(url, headers=headers, json=payload)
             if res.status_code != 200:
-                # Fallback to imagen-3.0-generate-002 if gemini-3.1-flash-image returns 404 or unsupported modality
-                fallback_url = f"https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:generateImages?key={self.api_key}"
+                fallback_url = "https://generativelanguage.googleapis.com/v1beta/models/imagen-3.0-generate-002:generateImages"
                 fallback_payload = {
                     "prompt": prompt,
                     "numberOfImages": 1,
                     "outputMimeType": "image/png",
                     "aspectRatio": "1:1"
                 }
-                fallback_res = await client.post(fallback_url, json=fallback_payload)
+                fallback_res = await client.post(fallback_url, headers=headers, json=fallback_payload)
                 if fallback_res.status_code == 200:
                     data = fallback_res.json()
                     try:
@@ -63,23 +77,20 @@ class GeminiImageClient:
                         return base64.b64decode(b64_data)
                     except (KeyError, IndexError):
                         pass
-                raise RuntimeError(f"Gemini Image Gen Error ({res.status_code}): {res.text}")
+                raise RuntimeError(f"Gemini Image Gen Error (HTTP {res.status_code})")
 
             data = res.json()
-            try:
-                candidates = data.get("candidates", [])
-                if not candidates:
-                    raise RuntimeError(f"No image candidate generated: {data}")
+            candidates = data.get("candidates", [])
+            if not candidates:
+                raise RuntimeError("No image candidate generated.")
 
-                parts = candidates[0].get("content", {}).get("parts", [])
-                for part in parts:
-                    if "inlineData" in part:
-                        b64_data = part["inlineData"]["data"]
-                        return base64.b64decode(b64_data)
+            parts = (candidates[0].get("content") or {}).get("parts", [])
+            for part in parts:
+                if "inlineData" in part:
+                    b64_data = part["inlineData"]["data"]
+                    return base64.b64decode(b64_data)
 
-                # Fallback if image bytes not directly in inlineData
-                raise RuntimeError(f"No inline image data found in response: {data}")
-            except Exception as e:
-                raise RuntimeError(f"Failed to parse Gemini image output: {str(e)}")
+            raise RuntimeError("No inline image data found in response.")
+
 
 gemini_image_client = GeminiImageClient()

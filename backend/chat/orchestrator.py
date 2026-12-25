@@ -186,7 +186,6 @@ class ChatOrchestrator:
             or bool(getattr(req, "deep_search", False))
             or bool(getattr(req, "search_query", None))
             or bool(req.search_category and req.search_category != "all")
-            or bool(ctx.enable_search and req.enable_web_search is not False)
         )
         decision = await decide_search(
             raw_user_text,
@@ -217,6 +216,7 @@ class ChatOrchestrator:
                 is_explicit = decision.source == "explicit"
                 fetch_n = 5 if effective_deep else min(max(1, settings.WEB_FETCH_MAX_PAGES), 2)
                 max_res = max(1, min(int(getattr(settings, "SERPER_QUERY_NUM_RESULTS", 10)), 10))
+                t_search_start = time.monotonic()
                 data = await search_service.search_and_fetch(
                     query=query,
                     max_results=max_res,
@@ -227,6 +227,7 @@ class ChatOrchestrator:
                     use_planner=effective_deep,
                     bypass_cache=bool(getattr(req, "bypass_cache", False)),
                 )
+                search_dur_ms = int((time.monotonic() - t_search_start) * 1000)
                 search_calls += data.get("search_calls", 1)
                 pages_fetched += data.get("pages_fetched", sum(bool(p.get("fetched", False)) for p in data.get("roamed_pages", [])))
                 all_urls = set(data.get("all_urls") or [])
@@ -246,7 +247,7 @@ class ChatOrchestrator:
                     "and explicitly note when a claim relies on a 'SEARCH SNIPPET ONLY' entry rather than a fetched page. "
                     "If retrieval failed or quota was reached, state clearly that live sources could not be verified."
                 )
-                tool_trace.append({"tool": "web.search", "success": success, "duration_ms": int((time.time() - start_time) * 1000)})
+                tool_trace.append({"tool": "web.search", "success": success, "duration_ms": search_dur_ms})
                 tool_steps += 1
                 sources_list = data.get("sources")
                 if sources_list is None:
@@ -292,6 +293,8 @@ class ChatOrchestrator:
                     result = await search_service.fetch(url, max_chars=5000)
                     dur_ms = int((time.monotonic() - t0) * 1000)
                     pages_fetched += int(result.success)
+                    if result.success and url:
+                        evidence_urls.add(url)
                     tool_steps += 1
                     tool_failures += int(not result.success)
                     target["content"] += "\n\n" + fence_tool_data("web.fetch", result.content if result.success else "Page retrieval failed.")
@@ -320,6 +323,7 @@ class ChatOrchestrator:
                 t for t in selected_tools
                 if (t.source != 'mcp' or mcp_enabled)
                 and (not (retrieval_requested and t.name.startswith('web.')) or followup_allowed)
+                and not (url_fetch_requested and t.name == 'web.fetch')
             ]
             if any(t.name.startswith("web.") for t in selected_tools):
                 if followup_allowed:
@@ -338,49 +342,27 @@ class ChatOrchestrator:
             followup_fetch_cap = int(getattr(settings, "AGENT_DEEP_FOLLOWUP_FETCHES", 2)) if followup_allowed else None
 
             try:
-                if primary_timeout is not None:
-                    async with asyncio.timeout(primary_timeout):
-                        run_res: AgentRunResult = await self.agent_runtime.run(
-                            messages=ctx.working_messages,
-                            provider=provider,
-                            model_name=model_name,
-                            system_prompt=ctx.persona,
-                            temperature=ctx.temperature,
-                            media_parts=ctx.media_parts,
-                            tools=selected_tools,
-                            channel_id=req.channel_id,
-                            user_id=req.user_id,
-                            guild_id=req.guild_id,
-                            operating_mode=ctx.mode,
-                            allow_code_exec=ctx.allow_code_exec,
-                            auto_code_test_mode=ctx.auto_code_test_mode,
-                            thinking_enabled=ctx.thinking_enabled,
-                            deep_search=effective_deep,
-                            max_steps=remaining_steps,
-                            max_search_calls=followup_search_cap,
-                            max_pages_fetched=followup_fetch_cap,
-                        )
-                else:
-                    run_res = await self.agent_runtime.run(
-                        messages=ctx.working_messages,
-                        provider=provider,
-                        model_name=model_name,
-                        system_prompt=ctx.persona,
-                        temperature=ctx.temperature,
-                        media_parts=ctx.media_parts,
-                        tools=selected_tools,
-                        channel_id=req.channel_id,
-                        user_id=req.user_id,
-                        guild_id=req.guild_id,
-                        operating_mode=ctx.mode,
-                        allow_code_exec=ctx.allow_code_exec,
-                        auto_code_test_mode=ctx.auto_code_test_mode,
-                        thinking_enabled=ctx.thinking_enabled,
-                        deep_search=effective_deep,
-                        max_steps=remaining_steps,
-                        max_search_calls=followup_search_cap,
-                        max_pages_fetched=followup_fetch_cap,
-                    )
+                run_res: AgentRunResult = await self.agent_runtime.run(
+                    messages=ctx.working_messages,
+                    provider=provider,
+                    model_name=model_name,
+                    system_prompt=ctx.persona,
+                    temperature=ctx.temperature,
+                    media_parts=ctx.media_parts,
+                    tools=selected_tools,
+                    channel_id=req.channel_id,
+                    user_id=req.user_id,
+                    guild_id=req.guild_id,
+                    operating_mode=ctx.mode,
+                    allow_code_exec=ctx.allow_code_exec,
+                    auto_code_test_mode=ctx.auto_code_test_mode,
+                    thinking_enabled=ctx.thinking_enabled,
+                    deep_search=effective_deep,
+                    max_steps=remaining_steps,
+                    max_search_calls=followup_search_cap,
+                    max_pages_fetched=followup_fetch_cap,
+                    turn_timeout=primary_timeout,
+                )
             except Exception as runtime_err:
                 if not fallback_candidates:
                     raise runtime_err
@@ -455,6 +437,9 @@ class ChatOrchestrator:
             output_tokens = run_res.output_tokens
             agent_run_id = run_res.agent_run_id
             agent_duration_ms = run_res.duration_ms
+            for u in (getattr(run_res, "evidence_urls", None) or []):
+                if isinstance(u, str) and u:
+                    evidence_urls.add(u)
 
         # Route Path: Legacy v3 Generation (Backward Compatibility)
         else:
@@ -520,16 +505,27 @@ class ChatOrchestrator:
             else:
                 raw_response_text += "\n\nLive research unavailable; current sources could not be verified."
 
-        if retrieval_requested:
+        if retrieval_requested or evidence_urls:
             from backend.search.citations import validate_citations
             raw_response_text = validate_citations(raw_response_text, evidence_urls)
 
         # Extract generated files from response
         clean_response_text, extracted_files = extract_generated_files(raw_response_text)
         clean_response_text = sanitize_secrets(clean_response_text)
+        mention_participants = list(getattr(req, "participants", None) or [])
+        if getattr(req, "user_id", None):
+            existing_ids = {
+                str(getattr(p, "user_id", None) or (p.get("user_id") if isinstance(p, dict) else "") or "")
+                for p in mention_participants
+            }
+            if str(req.user_id) not in existing_ids:
+                mention_participants.append({
+                    "user_id": str(req.user_id),
+                    "username": getattr(req, "user_name", None) or str(req.user_id),
+                })
         clean_response_text, allowed_mention_ids = sanitize_discord_mentions(
             clean_response_text,
-            getattr(req, "participants", None),
+            mention_participants,
         )
         for f in extracted_files:
             if isinstance(f, dict) and "content" in f and isinstance(f["content"], str):
@@ -538,8 +534,10 @@ class ChatOrchestrator:
         from backend.memory.usage import usage_records
         records = usage_records.get() or []
         if records:
-            input_tokens = sum(r['input_tokens'] or 0 for r in records) if all(r['input_tokens'] is not None for r in records) else None
-            output_tokens = sum(r['output_tokens'] or 0 for r in records) if all(r['output_tokens'] is not None for r in records) else None
+            in_vals = [r['input_tokens'] for r in records if r.get('input_tokens') is not None]
+            out_vals = [r['output_tokens'] for r in records if r.get('output_tokens') is not None]
+            input_tokens = sum(in_vals) if in_vals else None
+            output_tokens = sum(out_vals) if out_vals else None
         duration_ms = int((time.time() - start_time) * 1000)
         logger.info(
             f"request_id={request_id} provider={provider} model={model_name} status=ok duration={duration_ms}ms"
@@ -569,10 +567,12 @@ class ChatOrchestrator:
         )
 
         if req.user_id:
+            from backend.security.sanitizer import sanitize_object
+            safe_messages = sanitize_object(req.messages)
             background_tasks.add_task(
                 extract_and_store_user_memories,
                 user_id=req.user_id,
-                messages=req.messages + [{"role": "assistant", "content": clean_response_text}],
+                messages=safe_messages + [{"role": "assistant", "content": clean_response_text}],
                 provider=provider,
                 model_name=model_name,
             )

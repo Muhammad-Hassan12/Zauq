@@ -41,7 +41,11 @@ async def set_admin_role(req: SetRoleRequest):
     """Sets or clears the designated admin/staff role for Zauq management."""
     if not req.guild_id or req.guild_id == "dm":
         raise HTTPException(status_code=400, detail="Valid guild_id is required.")
-    res = await db_helper.upsert_guild_config(guild_id=req.guild_id, admin_role_id=req.role_id)
+    res = await db_helper.upsert_guild_config(
+        guild_id=req.guild_id,
+        admin_role_id=req.role_id,
+        clear_admin_role=(req.role_id is None),
+    )
     return {"status": "success", "guild_id": req.guild_id, "admin_role_id": req.role_id, "data": res}
 
 @router.get("/metrics")
@@ -75,15 +79,14 @@ async def purge_user_data(user_id: str = Query(..., max_length=30)):
         raise HTTPException(status_code=500, detail="Failed to purge user data. Please try again.")
 
 @router.get("/memory_stats")
-async def memory_stats(guild_id: Optional[str] = Query(None)):
+async def memory_stats(guild_id: Optional[str] = Query(None, max_length=30)):
     """Returns count of user memories and server lore entries, optionally filtered by guild."""
     if not db_helper.supabase:
         return {"user_memories": 0, "server_lore": 0, "source": "no_db"}
 
     try:
-        import asyncio
-        mem_query = lambda: db_helper.supabase.table("user_memories").select("memory_id", count="exact").execute()
-        lore_query_builder = db_helper.supabase.table("server_lore").select("lore_id", count="exact")
+        mem_query = lambda: db_helper.supabase.table("user_memories").select("memory_id", count="exact", head=True).execute()
+        lore_query_builder = db_helper.supabase.table("server_lore").select("lore_id", count="exact", head=True)
         if guild_id:
             lore_query_builder = lore_query_builder.eq("guild_id", guild_id)
         lore_query = lambda: lore_query_builder.execute()
@@ -184,6 +187,10 @@ async def _probe_supabase_migrations() -> tuple[bool, List[str]]:
         lambda: db_helper.supabase.table("guild_configs").select("guild_id,default_endpoint_url").limit(1).execute(),
         "007_v4_tier3_endpoints.sql",
     )
+    await _check(
+        lambda: db_helper.supabase.table("scheduled_reminders").select("reminder_id,delivering").limit(1).execute(),
+        "008_v4_reconcile_schema.sql",
+    )
     return True, pending
 
 
@@ -224,7 +231,7 @@ async def admin_health(
                 tier3_info["error"] = probe_err
         except Exception as exc:
             tier3_info["online"] = False
-            tier3_info["error"] = str(exc)[:150]
+            tier3_info["error"] = f"Probe failed ({type(exc).__name__})"
 
     return {
         "status": "ok",

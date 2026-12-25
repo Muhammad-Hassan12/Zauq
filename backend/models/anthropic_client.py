@@ -40,6 +40,8 @@ class AnthropicClient:
         system_prompt: Optional[str] = None,
         media_parts: Optional[List[Dict[str, str]]] = None,
         model_name: Optional[str] = None,
+        *,
+        has_tools: bool = True,
     ) -> tuple[Optional[str], List[Dict[str, Any]]]:
         """Separates system prompt from messages and formats media/tool blocks natively for Anthropic."""
         system_parts: List[str] = []
@@ -52,7 +54,7 @@ class AnthropicClient:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             continuation = msg.get('_provider_continuation', {})
-            if role in ('assistant', 'model') and continuation.get('provider') == 'anthropic':
+            if has_tools and role in ('assistant', 'model') and continuation.get('provider') == 'anthropic':
                 import copy
                 formatted_messages.append({'role':'assistant','content':copy.deepcopy(continuation['content'])})
                 continue
@@ -66,27 +68,46 @@ class AnthropicClient:
                 call_id = msg.get("tool_call_id", "")
                 result_content = msg.get("content", "")
                 is_err = bool(msg.get("is_error", False))
-                formatted_messages.append({
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": call_id,
-                            "content": str(result_content),
-                            "is_error": is_err,
-                        }
-                    ]
-                })
+                if not has_tools:
+                    # Final synthesis without tools: flatten tool_result into plain text so Anthropic accepts it
+                    tool_name = msg.get("tool_name") or msg.get("name") or "tool"
+                    status_tag = "ERROR" if is_err else "OK"
+                    formatted_messages.append({
+                        "role": "user",
+                        "content": f"[Completed tool observation — {tool_name} ({status_tag})]:\n{result_content}",
+                    })
+                else:
+                    formatted_messages.append({
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": call_id,
+                                "content": str(result_content),
+                                "is_error": is_err,
+                            }
+                        ]
+                    })
                 continue
 
             if role in ["assistant", "model"] and msg.get("tool_calls"):
+                if not has_tools:
+                    summary_lines = [str(content).strip()] if content else []
+                    for tc in msg.get("tool_calls", []):
+                        tc_name = tc.get("name", "") if isinstance(tc, dict) else tc.name
+                        summary_lines.append(f"[Called tool: {tc_name}]")
+                    formatted_messages.append({
+                        "role": "assistant",
+                        "content": "\n".join(summary_lines) or "[Called tool]",
+                    })
+                    continue
                 blocks: List[Dict[str, Any]] = []
                 if content:
                     blocks.append({"type": "text", "text": str(content)})
                 for tc in msg.get("tool_calls", []):
                     tc_id = tc.get("id", "") if isinstance(tc, dict) else tc.id
                     tc_name = tc.get("name", "") if isinstance(tc, dict) else tc.name
-                    alias_name = canonical_to_alias(tc_name) if "." in tc_name else tc_name
+                    alias_name = canonical_to_alias(tc_name) if tc_name else tc_name
                     tc_args = tc.get("arguments", {}) if isinstance(tc, dict) else tc.arguments
                     blocks.append({
                         "type": "tool_use",
@@ -106,13 +127,16 @@ class AnthropicClient:
                 "content": str(content)
             })
 
+        _SUPPORTED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/gif", "image/webp"}
         if media_parts and formatted_messages and supports_vision("anthropic", model_name):
             image_blocks = []
             for part in media_parts:
                 p_type = part.get("type", "")
-                mime = part.get("mime_type", "image/png")
+                mime = (part.get("mime_type") or "image/png").lower()
+                if mime == "image/jpg":
+                    mime = "image/jpeg"
                 b64 = part.get("bytes_b64", "")
-                if (p_type == "image" or "image" in mime) and b64:
+                if (p_type == "image" or "image" in mime) and b64 and mime in _SUPPORTED_IMAGE_MIMES:
                     image_blocks.append({
                         "type": "image",
                         "source": {
@@ -124,28 +148,34 @@ class AnthropicClient:
 
             if image_blocks:
                 last_msg = next((m for m in reversed(formatted_messages) if m['role'] == 'user' and not (isinstance(m['content'], list) and any(b.get('type') == 'tool_result' for b in m['content']))), None)
-                if last_msg is None:
-                    return ('\n\n'.join(system_parts) or None), formatted_messages
-                existing_text = last_msg["content"]
-                blocks: List[Dict[str, Any]] = list(image_blocks)
-                if isinstance(existing_text, list):
-                    blocks.extend(existing_text)
-                elif existing_text:
-                    blocks.append({"type": "text", "text": existing_text})
-                last_msg["content"] = blocks
+                if last_msg is not None:
+                    existing_text = last_msg["content"]
+                    blocks = list(image_blocks)
+                    if isinstance(existing_text, list):
+                        blocks.extend(existing_text)
+                    elif existing_text:
+                        blocks.append({"type": "text", "text": existing_text})
+                    last_msg["content"] = blocks
 
         merged = []
         for msg in formatted_messages:
             if merged and merged[-1]['role'] == msg['role']:
                 for item in (merged[-1], msg):
                     if isinstance(item['content'], str):
-                        item['content'] = [{'type':'text','text':item['content']}]
+                        item['content'] = [{'type': 'text', 'text': item['content']}] if item['content'] else []
                 merged[-1]['content'].extend(msg['content'])
             else:
                 merged.append(msg)
         formatted_messages = merged
         combined_system = "\n\n".join(system_parts).strip() if system_parts else None
         return combined_system, formatted_messages
+
+    @staticmethod
+    def _ensure_leading_user_message(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Anthropic requires conversations sent to /v1/messages to start with a user turn."""
+        if messages and messages[0].get("role") == "assistant":
+            return [{"role": "user", "content": "Continue."}] + list(messages)
+        return messages
 
     async def generate(
         self,
@@ -164,8 +194,9 @@ class AnthropicClient:
         model = model_name or self.default_model
         url = f"{self.base_url}/v1/messages"
         system, formatted_msgs = self._format_messages_and_system(
-            messages, system_prompt, media_parts, model_name=model
+            messages, system_prompt, media_parts, model_name=model, has_tools=bool(tools)
         )
+        formatted_msgs = self._ensure_leading_user_message(formatted_msgs)
 
         max_tokens = 8192 if thinking_enabled else 4096
 
@@ -186,7 +217,7 @@ class AnthropicClient:
             payload["temperature"] = max(0.0, min(1.0, temperature))
 
         if tools:
-            payload["tools"] = tools
+            payload["tools"] = to_anthropic_tools(tools)
 
         call_timeout = (
             settings.PROVIDER_DEEP_CALL_TIMEOUT_SECONDS
@@ -228,8 +259,9 @@ class AnthropicClient:
         model = model_name or self.default_model
         url = f"{self.base_url}/v1/messages"
         system, formatted_msgs = self._format_messages_and_system(
-            messages, system_prompt, media_parts, model_name=model
+            messages, system_prompt, media_parts, model_name=model, has_tools=bool(tools)
         )
+        formatted_msgs = self._ensure_leading_user_message(formatted_msgs)
 
         max_tokens = 8192 if thinking_enabled else 4096
 
@@ -250,7 +282,7 @@ class AnthropicClient:
             payload["temperature"] = max(0.0, min(1.0, temperature))
 
         if tools:
-            payload["tools"] = tools
+            payload["tools"] = to_anthropic_tools(tools)
 
         async with httpx.AsyncClient(timeout=httpx.Timeout(600.0, connect=30.0)) as client:
             async with client.stream("POST", url, json=payload, headers=self._headers()) as response:
@@ -298,6 +330,7 @@ class AnthropicClient:
         system, formatted_msgs = self._format_messages_and_system(
             messages, system_prompt, media_parts, model_name=model
         )
+        formatted_msgs = self._ensure_leading_user_message(formatted_msgs)
 
         max_tokens = 8192 if thinking_enabled else 4096
 

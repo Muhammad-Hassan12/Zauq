@@ -3,7 +3,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from backend.config import settings
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 class RemindSlash(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -37,7 +37,7 @@ class RemindSlash(commands.Cog):
             async with api_client(timeout=10.0) as client:
                 res = await client.post(f"{BACKEND_URL}/api/reminders/create", json=payload)
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Failed to set reminder: {res.text}")
+                    await interaction.followup.send(f"⚠️ Failed to set reminder: {format_backend_error(res)}")
                     return
 
                 embed = discord.Embed(
@@ -45,7 +45,7 @@ class RemindSlash(commands.Cog):
                     description=f"Zauq will remind you in **{in_minutes} minute(s)**:",
                     color=discord.Color.blue()
                 )
-                embed.add_field(name="Message", value=f"\"{message}\"", inline=False)
+                embed.add_field(name="Message", value=f"\"{message[:1000]}\"", inline=False)
                 embed.set_footer(text=f"Requested by @{interaction.user.name}")
                 await interaction.followup.send(embed=embed)
 

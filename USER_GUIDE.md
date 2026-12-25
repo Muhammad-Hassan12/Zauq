@@ -10,7 +10,7 @@ For rotating Tier-3 GPU endpoints (e.g., Cloudflare quick tunnels, ngrok, vLLM, 
 - Slash command: `/model tunnel url:https://xxx.trycloudflare.com scope:Channel|Server [model_name] [activate:true]`
 - Admin chat shortcut: `@Zauq set tunnel https://xxx.trycloudflare.com` (append `for server` for server-wide default)
 
-Tier-3 URLs must use `https://`, pass SSRF public-IP checks (and optional `TIER3_ALLOWED_HOSTS`), and pass a live `/v1/models` or `/health` probe. Hosted models are auto-detected from `/v1/models` when omitted. Resolution follows **channel override → server default → `.env KAGGLE_TUNNEL_URL`**.
+Tier-3 URLs must use `https://`, pass SSRF public-IP checks (and optional `TIER3_ALLOWED_HOSTS`), and pass a live `/v1/models` or `/health` probe. In DMs, admin commands require the **bot owner**; connecting dynamic Tier-3 tunnels (`/model tunnel` or `/model set tunnel_url`) also requires the bot owner whenever `KAGGLE_API_KEY` is configured without `TIER3_ALLOWED_HOSTS`. Hosted models are auto-detected from `/v1/models` when omitted. Resolution follows **channel override → server default → `.env KAGGLE_TUNNEL_URL`**.
 
 `/persona set`, `/persona preset` (`Company Dev`, `Study Tutor`, `Strict Concise`, `Bilingual Hangout`), `/persona view`, and `/persona reset` manage a channel's custom system prompt while keeping all security policies active. Default Dev and Hangout personas are neutral open-source prompts; store any creator or organization facts on your instance via `/remember` (e.g., `scope:Global` or `scope:Server`).
 
@@ -66,9 +66,9 @@ Automatic testing also requires channel permission and an enabled agent with a n
 
 `/agent status` shows effective runtime/MCP settings, budgets and auto mode for the current channel. `/agent tools` shows the backend's guild-visible registry with pagination. Administrators can save `/agent enable enabled:true/false` for Channel or Server scope. Operator master flags and allowlists take precedence; a saved enable does not bypass them.
 
-`/mcp status` reports connection health; `/mcp tools` lists the configured external tools visible to the current guild. The operator chooses trusted servers, grants tools and classifies risks. Discovery alone does not authorize a tool. DMs cannot use guild-only tools.
+`/mcp status` reports connection health; `/mcp tools` lists the configured external tools visible to the current guild. The operator chooses trusted servers, explicitly grants tools in `allowed_tools` (`tool_risks` classifies risk only), and enforces scope. Discovery alone does not authorize a tool. DMs cannot use guild-only tools.
 
-A write/destructive call creates a pending action with its tool, arguments, risk and initiating user. Review the preview; for a large payload, **Review arguments** downloads the complete sanitized JSON. The initiating user or a Discord administrator may click **Approve** or **Deny**. Only an approved, intact, unexpired action can be claimed for execution. Approvals expire after five minutes.
+A write/destructive call creates a pending action with its tool, arguments, risk and initiating user. Review the preview; for a large payload, **Review arguments** downloads the complete sanitized JSON. The initiating user or a Discord administrator may click **Approve** or **Deny**; actions staged without a valid initiating user require an administrator override. Only an approved, intact, unexpired action with a valid signature can be claimed for execution. Approvals expire after five minutes.
 
 Repeated clicks cannot start the same action twice. A claim is an at-most-once attempt: a timeout or crash can leave the external outcome uncertain. Verify the target system before creating a replacement action. If the tool, risk or scope changes, execution can be refused even after approval. Denial and expiry do not execute the tool.
 
@@ -85,14 +85,14 @@ Repeated clicks cannot start the same action twice. A claim is an at-most-once a
 | `/mcp status`, `/mcp tools` | External connection/tool visibility |
 | `/file generate`, `/create_file` | Generate a downloadable standalone file |
 | `/export`, `/summarize` | Export or summarize recent context |
-| `/remember`, `/ingest_repo` | Add server/global lore (retrieved only when relevant) or a repository README |
+| `/remember`, `/ingest_repo` | Add server/global lore (bot owner for `global`, server admin for `server` or `/ingest_repo`) |
 | `/github pr`, `/github issue` | Read and summarize GitHub items |
-| `/voice join`, `/voice leave`, `/tts` | Voice-channel connection and speech output |
+| `/voice join`, `/voice leave`, `/tts` | Server-only voice-channel connection (same channel or `Move Members` to move/disconnect) and speech output |
 | `/image`, `/meme`, `/trivia` | Media and community activities |
-| `/remind`, `/rank`, `/leaderboard`, `/stats` | Reminders, participation and usage statistics |
-| `/moderation enable`, `/moderation sensitivity`, `/moderation log` | Server moderation controls |
-| `/admin health`, `/admin memory`, `/admin channels`, `/admin set_role` | Live diagnostics (providers, quota, migrations, sandbox, tunnel) and admin config |
-| `/memory list`, `/memory delete`, `/forget`, `/privacy` | Inspect/delete individual or all episodic facts and inspect disclosure |
+| `/remind`, `/rank`, `/leaderboard`, `/stats` | Reminders, participation (server-only `/leaderboard`), and usage statistics (bot owner for DM `/stats`) |
+| `/moderation enable`, `/moderation sensitivity`, `/moderation log` | Server-only moderation controls |
+| `/admin health`, `/admin memory`, `/admin channels`, `/admin set_role` | Live diagnostics and server-only admin config (`memory`, `channels`, `set_role`) |
+| `/memory list`, `/memory delete`, `/forget`, `/privacy` | Inspect/delete individual (validated hex/UUID ID) or all episodic facts and inspect disclosure |
 
 The owner-only `!sync` maintenance command refreshes Discord command registration. Exact availability/permissions are enforced by each command and server configuration. Approval is through buttons; there is no shipped `/approve` command. Deep research uses `/search deep:true`; there is no separate `/research` command.
 

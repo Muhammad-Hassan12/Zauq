@@ -1,20 +1,12 @@
-import re
-import time
-import base64
-import asyncio
+import json
 import logging
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Query
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Depends, Query
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Dict, Optional, Any, Literal
 
-from backend.config import settings
 from backend.memory.db import db_helper
-from backend.models.router import model_router
-from backend.memory.episodic import extract_and_store_user_memories, get_relevant_user_memories
-from backend.parsers.file_parser import parse_attachment, extract_generated_files
-from backend.integrations.web_search import web_search_engine
-from backend.memory.metrics import log_request_metric
+from backend.middleware.admin_auth import require_admin_token
 
 logger = logging.getLogger("zauq.chat")
 
@@ -25,9 +17,16 @@ class ChatMessage(BaseModel):
     content: str
 
 class AttachmentItem(BaseModel):
-    filename: str
-    content_type: Optional[str] = ""
+    filename: str = Field(..., max_length=255)
+    content_type: Optional[str] = Field(default="", max_length=128)
     bytes_b64: Optional[str] = None
+
+    @field_validator("bytes_b64")
+    @classmethod
+    def _validate_bytes_b64(cls, v):
+        if v is not None and len(v) > 14_000_000:
+            raise ValueError("Attachment exceeds maximum allowed size (10 MB).")
+        return v
 
 class ParticipantItem(BaseModel):
     user_id: str
@@ -85,30 +84,35 @@ class ChatRequest(BaseModel):
     @field_validator('attachments')
     @classmethod
     def _validate_attachments(cls, v):
-        """Limit attachment count and individual size."""
+        """Limit attachment count and total combined payload size."""
         if v is None:
             return v
         if len(v) > 4:
             raise ValueError("Too many attachments. Maximum is 4 per request.")
+        total_b64 = sum(len(att.bytes_b64 or "") for att in v)
+        if total_b64 > 28_000_000:
+            raise ValueError("Combined attachments exceed maximum allowed size (20 MB).")
         return v
 
 class ChannelProfileRequest(BaseModel):
-    channel_id: Optional[str] = None
-    guild_id: Optional[str] = None
+    channel_id: Optional[str] = Field(default=None, max_length=30)
+    guild_id: Optional[str] = Field(default=None, max_length=30)
     scope: Optional[str] = "channel"  # 'channel' or 'server'
-    operating_mode: str
-    temperature: Optional[float] = None
+    operating_mode: Literal["dev", "hangout"]
+    temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     allow_code_exec: Optional[bool] = None
     thinking_enabled: Optional[bool] = None
 
-@router.post("/profile")
+@router.post("/profile", dependencies=[Depends(require_admin_token)])
 async def update_channel_profile(req: ChannelProfileRequest):
     try:
         temp = req.temperature if req.temperature is not None else (0.2 if req.operating_mode == "dev" else 0.85)
         allow_exec = req.allow_code_exec if req.allow_code_exec is not None else (req.operating_mode == "dev")
         scope = (req.scope or "channel").lower()
 
-        if scope in ["server", "community", "guild"] and req.guild_id and req.guild_id != "dm":
+        if scope in ["server", "community", "guild"]:
+            if not req.guild_id or req.guild_id == "dm":
+                raise HTTPException(status_code=400, detail="Server scope requires a valid guild_id.")
             res = await db_helper.upsert_guild_config(
                 guild_id=req.guild_id,
                 default_mode=req.operating_mode
@@ -130,10 +134,12 @@ async def update_channel_profile(req: ChannelProfileRequest):
                 thinking_enabled=thinking
             )
             return {"status": "success", "scope": "channel", "data": res}
-    except Exception as e:
+    except HTTPException:
+        raise
+    except Exception:
         raise HTTPException(status_code=500, detail="Operation failed. Please try again.")
 
-@router.post("/profile/reset")
+@router.post("/profile/reset", dependencies=[Depends(require_admin_token)])
 async def reset_channel_profile(channel_id: str = Query(..., max_length=30)):
     """Deletes a channel mode override so the channel inherits the community server default mode."""
     success = await db_helper.delete_channel_profile(channel_id)
@@ -145,11 +151,11 @@ async def reset_channel_profile(channel_id: str = Query(..., max_length=30)):
     }
 
 class ThinkingToggleRequest(BaseModel):
-    channel_id: str
-    guild_id: Optional[str] = None
+    channel_id: str = Field(..., max_length=30)
+    guild_id: Optional[str] = Field(default=None, max_length=30)
     thinking_enabled: bool
 
-@router.post("/thinking")
+@router.post("/thinking", dependencies=[Depends(require_admin_token)])
 async def toggle_thinking_mode(req: ThinkingToggleRequest):
     """
     Toggle Gemini thinking/reasoning mode for a specific channel.
@@ -197,7 +203,7 @@ async def get_channel_persona(channel_id: str = Query(..., max_length=30), guild
     }
 
 
-@router.post("/persona")
+@router.post("/persona", dependencies=[Depends(require_admin_token)])
 async def update_channel_persona(req: PersonaUpdateRequest):
     if req.prompt is not None and len(req.prompt) > 3000:
         raise HTTPException(status_code=400, detail="Custom persona prompt must be 3,000 characters or fewer.")
@@ -270,6 +276,6 @@ async def chat_completion_stream(req: ChatRequest, background_tasks: BackgroundT
         "provider", "model", "request_id", "fallback_triggered", "incomplete", "tool_steps"
     ) if key in payload}
     return StreamingResponse(
-        event_generator(), media_type="text/event-stream", background=background_tasks,
+        event_generator(), media_type="text/plain; charset=utf-8", background=background_tasks,
         headers={"X-Zauq-Metadata": json.dumps(metadata, ensure_ascii=True)},
     )

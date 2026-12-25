@@ -33,8 +33,10 @@ def generate_action_signature(action_id: str, user_id: str, tool_name: str, expi
 
 def verify_action_signature(signature: str, action_id: str, user_id: str, tool_name: str, expires_at: float, **kwargs) -> bool:
     """Verify validity of an action signature."""
+    if not isinstance(signature, str) or not signature:
+        return False
     expected = generate_action_signature(action_id, user_id, tool_name, expires_at, **kwargs)
-    return hmac.compare_digest(signature, expected)
+    return hmac.compare_digest(signature.encode("utf-8"), expected.encode("utf-8"))
 
 
 class ActionService:
@@ -98,6 +100,8 @@ class ActionService:
         user_id: str,
         signature: Optional[str] = None,
         is_admin: bool = False,
+        *,
+        require_signature: bool = False,
     ) -> PendingAction:
         """Approve a pending action. Enforces authorization, non-expiration, and signature validity."""
         action = await self.store.get(action_id)
@@ -105,7 +109,8 @@ class ActionService:
             raise KeyError(f"Pending action '{action_id}' not found.")
 
         if action.status == "expired" or action.is_expired():
-            await self.store.update_status(action_id, "expired")
+            if action.status != "expired":
+                await self.store.update_status(action_id, "expired", expected_status=action.status)
             logger.warning(f"Attempted to approve expired action '{action_id}' by user '{user_id}'.")
             raise ValueError(f"Action '{action_id}' has expired and cannot be approved.")
 
@@ -115,8 +120,8 @@ class ActionService:
             )
             raise ValueError(f"Action '{action_id}' is already {action.status} and cannot be approved.")
 
-        # Authorization: only initiating user or explicit admin override
-        if not is_admin and str(action.user_id) != str(user_id):
+        # Authorization: only initiating user (non-sentinel) or explicit admin override
+        if not is_admin and (not action.user_id or action.user_id == "unknown" or str(action.user_id) != str(user_id)):
             logger.warning(
                 f"Unauthorized approval attempt for action '{action_id}': "
                 f"initiator={action.user_id}, attempted_by={user_id}"
@@ -125,8 +130,11 @@ class ActionService:
                 f"User '{user_id}' is not authorized to approve action initiated by '{action.user_id}'."
             )
 
-        # Signature verification if signature provided
-        signature = signature or action.signature
+        if require_signature and not signature:
+            raise ValueError("Action signature is required for approval.")
+
+        # Signature verification
+        signature = signature if require_signature else (signature or action.signature)
         if signature:
             if not verify_action_signature(signature, action.action_id, action.user_id, action.tool_name, action.expires_at, arguments=action.arguments,guild_id=action.guild_id,channel_id=action.channel_id,risk=action.risk):
                 logger.warning(f"Signature mismatch on action '{action_id}'.")
@@ -156,7 +164,7 @@ class ActionService:
         if action.status != "pending":
             raise ValueError(f"Action '{action_id}' is already {action.status} and cannot be denied.")
 
-        if not is_admin and str(action.user_id) != str(user_id):
+        if not is_admin and (not action.user_id or action.user_id == "unknown" or str(action.user_id) != str(user_id)):
             raise PermissionError(
                 f"User '{user_id}' is not authorized to deny action initiated by '{action.user_id}'."
             )

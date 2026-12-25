@@ -7,6 +7,8 @@ services:
     restart: unless-stopped
     ports:
       - "127.0.0.1:8002:8002"
+    volumes:
+      - zauq_logs:/app/logs
     env_file:
       - .env
     environment:
@@ -14,10 +16,18 @@ services:
       - SANDBOX_RUNNER_URL=http://sandbox-runner:8001
       - BACKEND_HOST=0.0.0.0
       - DEVELOPMENT_MODE=false
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     depends_on:
-      - sandbox-runner
+      sandbox-runner:
+        condition: service_healthy
     networks:
       - zauq_network
+      - sandbox_net
 
   sandbox-runner:
     build:
@@ -38,8 +48,14 @@ services:
       - SANDBOX_MAX_OUTPUT_CHARS=${SANDBOX_MAX_OUTPUT_CHARS:-12000}
       - SANDBOX_SPOOL_DIR=/sandbox-spool
       - SANDBOX_HOST_SPOOL_DIR=${SANDBOX_HOST_SPOOL_DIR:-/var/lib/zauq/sandbox}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
     networks:
-      - zauq_network
+      - sandbox_net
 
   bot:
     build:
@@ -51,13 +67,21 @@ services:
       - .env
     environment:
       - INTERNAL_API_KEY=${INTERNAL_API_KEY:?Set INTERNAL_API_KEY}
+      - ADMIN_API_KEY=${ADMIN_API_KEY:-}
       - BACKEND_HOST=backend
       - BACKEND_PORT=8002
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
     networks:
       - zauq_network
+
+volumes:
+  zauq_logs:
 
 networks:
   zauq_network:
     driver: bridge
+  sandbox_net:
+    driver: bridge
+    internal: true

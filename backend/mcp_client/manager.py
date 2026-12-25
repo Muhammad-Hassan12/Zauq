@@ -160,7 +160,10 @@ class MCPManager:
                 await self._close_connection(conn)
                 if conn.consecutive_failures >= conn.max_consecutive_failures:
                     break
-                await asyncio.sleep(conn._backoff_seconds)
+                try:
+                    await asyncio.wait_for(conn.reconnect.wait(), timeout=conn._backoff_seconds)
+                except asyncio.TimeoutError:
+                    pass
                 conn._backoff_seconds = min(conn._backoff_seconds * 1.5, conn._max_backoff)
         finally:
             conn.ready.set()
@@ -280,12 +283,16 @@ class MCPManager:
                 if not conn.session or not conn.status.connected:
                     raise RuntimeError(f"MCP server '{conn.config.id}' is currently disconnected.")
                 sem = _get_mcp_call_semaphore()
-                timeout = float(getattr(settings, "MCP_DEFAULT_TIMEOUT_SECONDS", 20.0))
+                timeout = float(conn.config.timeout_seconds or getattr(settings, "MCP_DEFAULT_TIMEOUT_SECONDS", 20.0))
                 async with sem:
                     try:
                         return await asyncio.wait_for(conn.session.call_tool(tool_name, arguments=args), timeout=timeout)
-                    except Exception:
+                    except (ConnectionError, BrokenPipeError, EOFError, OSError):
                         self._schedule_reconnect(conn)
+                        raise
+                    except Exception as call_exc:
+                        if type(call_exc).__name__ in ("ClosedResourceError", "BrokenResourceError", "EndOfStream"):
+                            self._schedule_reconnect(conn)
                         raise
 
             # Adapt and register each tool
@@ -351,11 +358,20 @@ class MCPManager:
         await self._discover_and_register_tools(conn)
         return True
 
-    def get_status(self) -> dict[str, Any]:
-        """Return safe health status representation without credentials."""
+    def get_status(self, guild_id: str | None = None) -> dict[str, Any]:
+        """Return safe health status representation without credentials.
+
+        When guild_id is supplied, only returns servers authorized for that guild
+        (or configured with allow_global_access=True).
+        """
         servers_summary = [
             conn.status.to_safe_summary()
             for conn in self.connections.values()
+            if (
+                guild_id is None
+                or conn.config.allow_global_access
+                or (guild_id and guild_id in conn.config.allowed_guild_ids)
+            )
         ]
         return {
             "enabled": self.is_enabled(),

@@ -3,7 +3,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from backend.config import settings
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 class TriviaView(discord.ui.View):
     def __init__(self, correct_index: int, explanation: str, author_id: int, guild_id: str):
@@ -12,6 +12,17 @@ class TriviaView(discord.ui.View):
         self.explanation = explanation
         self.author_id = author_id
         self.guild_id = guild_id
+        self.message = None
+
+    async def on_timeout(self):
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+        if self.message:
+            try:
+                await self.message.edit(view=self)
+            except Exception:
+                pass
 
     async def _handle_answer(self, interaction: discord.Interaction, chosen_index: int):
         for child in self.children:
@@ -21,30 +32,16 @@ class TriviaView(discord.ui.View):
         user_id = str(interaction.user.id)
 
         if chosen_index == self.correct_index:
-            # Award +5 XP for correct answer
-            try:
-                async with api_client(timeout=5.0) as client:
-                    await client.post(
-                        f"{BACKEND_URL}/api/xp/award?user_id={user_id}&guild_id={self.guild_id}&display_name={interaction.user.display_name}&xp=5&stat_type=trivia_correct"
-                    )
-            except Exception:
-                pass
-
+            xp_amount = 5
+            stat_type = "trivia_correct"
             embed = discord.Embed(
                 title="🎉 Correct Answer! (+5 XP)",
                 description=f"**Congratulations @{interaction.user.name}!**\n\n💡 **Explanation:** {self.explanation}",
                 color=discord.Color.green()
             )
         else:
-            # Award +1 XP for participation
-            try:
-                async with api_client(timeout=5.0) as client:
-                    await client.post(
-                        f"{BACKEND_URL}/api/xp/award?user_id={user_id}&guild_id={self.guild_id}&display_name={interaction.user.display_name}&xp=1&stat_type=trivia_played"
-                    )
-            except Exception:
-                pass
-
+            xp_amount = 1
+            stat_type = "trivia_played"
             options_labels = ["A", "B", "C", "D"]
             correct_letter = options_labels[self.correct_index] if self.correct_index < len(options_labels) else str(self.correct_index + 1)
             embed = discord.Embed(
@@ -54,6 +51,22 @@ class TriviaView(discord.ui.View):
             )
 
         await interaction.response.edit_message(embed=embed, view=self)
+        self.stop()
+
+        try:
+            async with api_client(timeout=5.0) as client:
+                await client.post(
+                    f"{BACKEND_URL}/api/xp/award",
+                    params={
+                        "user_id": user_id,
+                        "guild_id": self.guild_id,
+                        "display_name": interaction.user.display_name,
+                        "xp": xp_amount,
+                        "stat_type": stat_type,
+                    },
+                )
+        except Exception:
+            pass
 
     @discord.ui.button(label="Option A", style=discord.ButtonStyle.primary, custom_id="btn_a")
     async def button_a(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -86,14 +99,17 @@ class TriviaSlash(commands.Cog):
     )
     async def start_trivia(self, interaction: discord.Interaction, difficulty: app_commands.Choice[str] = None):
         await interaction.response.defer(thinking=True)
-        guild_id = str(interaction.guild_id) if interaction.guild_id else "global"
+        guild_id = str(interaction.guild_id) if interaction.guild_id else "dm"
         diff_val = difficulty.value if difficulty else "medium"
 
         try:
             async with api_client(timeout=10.0) as client:
-                res = await client.get(f"{BACKEND_URL}/api/games/trivia?guild_id={guild_id}&difficulty={diff_val}")
+                res = await client.get(
+                    f"{BACKEND_URL}/api/games/trivia",
+                    params={"guild_id": guild_id, "difficulty": diff_val},
+                )
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Trivia Error: {res.text}")
+                    await interaction.followup.send(f"⚠️ Trivia Error: {format_backend_error(res)}")
                     return
 
                 data = res.json()
@@ -110,7 +126,7 @@ class TriviaSlash(commands.Cog):
                 embed.set_footer(text="Click a button below to answer within 60s! Correct answers win +5 XP.")
 
                 view = TriviaView(correct_index=correct_index, explanation=explanation, author_id=interaction.user.id, guild_id=guild_id)
-                await interaction.followup.send(embed=embed, view=view)
+                view.message = await interaction.followup.send(embed=embed, view=view, wait=True)
 
         except Exception as e:
             await interaction.followup.send(f"❌ Error initiating trivia: {e}")

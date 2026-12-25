@@ -3,6 +3,7 @@
 Defends against Server-Side Request Forgery across:
 - web.fetch (direct fetch and redirect chains)
 - Autonomous research roamers
+- Tier-3 remote worker tunnels
 - MCP HTTP client connections
 """
 
@@ -11,19 +12,24 @@ import asyncio
 import ipaddress
 import logging
 import socket
+import time
 import urllib.parse
 from typing import List, Set
 
 logger = logging.getLogger("zauq.security.ssrf")
 
-# Cloud metadata and loopback hostnames
-_BLOCKED_HOSTNAMES: Set[str] = frozenset({
-    "localhost",
+# Cloud metadata hostnames (always blocked even in operator private MCP mode)
+_METADATA_HOSTNAMES: Set[str] = frozenset({
     "metadata.google.internal",
     "metadata.internal",
     "instance-data",
     "169.254.169.254",
     "metadata.nic.internal",
+})
+
+# Cloud metadata and loopback hostnames
+_BLOCKED_HOSTNAMES: Set[str] = _METADATA_HOSTNAMES | frozenset({
+    "localhost",
 })
 
 # Specific IP networks that must never be targeted by public web fetching
@@ -34,7 +40,39 @@ _ADDITIONAL_BLOCKED_NETWORKS = [
     ipaddress.ip_network("240.0.0.0/4"),       # Reserved for future use (Class E)
     ipaddress.ip_network("fc00::/7"),          # IPv6 Unique Local Addresses (ULA)
     ipaddress.ip_network("fe80::/10"),         # IPv6 Link-Local
+    ipaddress.ip_network("fec0::/10"),         # Deprecated IPv6 Site-Local
 ]
+
+_LINK_LOCAL_V4 = ipaddress.ip_network("169.254.0.0/16")
+
+# Short-TTL bounded cache of validated public IPs for Tier-3 DNS-rebinding pinning
+_TIER3_IP_CACHE_TTL_SECONDS = 60.0
+_TIER3_IP_CACHE_MAX_ENTRIES = 128
+_TIER3_VALIDATED_IPS: dict[str, tuple[float, list[str]]] = {}
+
+
+def _cache_tier3_ips(normalized_url: str, ips: list[str]) -> None:
+    now = time.monotonic()
+    if len(_TIER3_VALIDATED_IPS) >= _TIER3_IP_CACHE_MAX_ENTRIES:
+        expired = [k for k, (ts, _) in _TIER3_VALIDATED_IPS.items() if now - ts >= _TIER3_IP_CACHE_TTL_SECONDS]
+        for k in expired:
+            _TIER3_VALIDATED_IPS.pop(k, None)
+        if len(_TIER3_VALIDATED_IPS) >= _TIER3_IP_CACHE_MAX_ENTRIES:
+            oldest = min(_TIER3_VALIDATED_IPS, key=lambda k: _TIER3_VALIDATED_IPS[k][0])
+            _TIER3_VALIDATED_IPS.pop(oldest, None)
+    _TIER3_VALIDATED_IPS[normalized_url.rstrip("/")] = (now, list(ips))
+
+
+def get_validated_tier3_ips(normalized_url: str) -> list[str]:
+    """Return pinned validated public IP list for a Tier-3 URL if cached and fresh."""
+    entry = _TIER3_VALIDATED_IPS.get((normalized_url or "").rstrip("/"))
+    if not entry:
+        return []
+    ts, ips = entry
+    if time.monotonic() - ts >= _TIER3_IP_CACHE_TTL_SECONDS:
+        _TIER3_VALIDATED_IPS.pop((normalized_url or "").rstrip("/"), None)
+        return []
+    return list(ips)
 
 
 def is_safe_ip_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -50,6 +88,7 @@ def is_safe_ip_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
         or ip.is_reserved
         or ip.is_multicast
         or ip.is_unspecified
+        or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local)
     ):
         return False
 
@@ -59,7 +98,6 @@ def is_safe_ip_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
             if ip in net:
                 return False
         except TypeError:
-            # IPv4 vs IPv6 network mismatch
             continue
 
     return True
@@ -68,6 +106,7 @@ def is_safe_ip_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
 def is_safe_public_url(url: str) -> bool:
     """Validates that a URL:
     - Uses http or https scheme
+    - Contains no embedded credentials
     - Does not resolve to private, loopback, link-local, or cloud metadata endpoints
     - Is safe for outbound fetching from the backend server
     """
@@ -78,13 +117,15 @@ def is_safe_public_url(url: str) -> bool:
         parsed = urllib.parse.urlparse(url.strip())
         if parsed.scheme not in ("http", "https"):
             return False
+        if parsed.username or parsed.password:
+            return False
 
         hostname = parsed.hostname
         if not hostname:
             return False
 
-        hostname_lower = hostname.lower().strip("[]")
-        if hostname_lower in _BLOCKED_HOSTNAMES:
+        hostname_lower = hostname.lower().strip("[]").rstrip(".")
+        if not hostname_lower or hostname_lower in _BLOCKED_HOSTNAMES:
             return False
 
         # Fast-path: direct IP address check
@@ -95,7 +136,7 @@ def is_safe_public_url(url: str) -> bool:
             pass
 
         # DNS resolution check
-        addr_info = socket.getaddrinfo(hostname, None)
+        addr_info = socket.getaddrinfo(hostname_lower, None)
         if not addr_info:
             return False
 
@@ -113,7 +154,7 @@ def is_safe_public_url(url: str) -> bool:
 
 def resolve_and_validate_public_ips(hostname: str, port: int) -> List[str]:
     """Resolve hostname synchronously and ensure every returned IP is public."""
-    hostname_lower = (hostname or "").lower().strip("[]")
+    hostname_lower = (hostname or "").lower().strip("[]").rstrip(".")
     if not hostname_lower or hostname_lower in _BLOCKED_HOSTNAMES:
         raise ValueError("Restricted destination")
     try:
@@ -125,7 +166,7 @@ def resolve_and_validate_public_ips(hostname: str, port: int) -> List[str]:
         if str(exc) == "Restricted destination":
             raise
 
-    addr_info = socket.getaddrinfo(hostname, port, 0, socket.SOCK_STREAM)
+    addr_info = socket.getaddrinfo(hostname_lower, port, 0, socket.SOCK_STREAM)
     ips: List[str] = []
     seen: Set[str] = set()
     for _family, _type, _proto, _canon, sockaddr in addr_info:
@@ -146,7 +187,7 @@ async def is_safe_public_url_async(url: str) -> bool:
 
 
 def _normalize_tier3_base_url(url: str) -> tuple[bool, str, str]:
-    """Validate syntax, HTTPS scheme, no credentials, and strip common API suffixes."""
+    """Validate syntax, HTTPS scheme, no credentials, valid port, and strip common API suffixes."""
     if not url or not isinstance(url, str):
         return False, "", "Endpoint URL cannot be empty."
     raw = url.strip()
@@ -163,14 +204,20 @@ def _normalize_tier3_base_url(url: str) -> tuple[bool, str, str]:
     if parsed.query or parsed.fragment:
         return False, "", "Query parameters and fragments are not permitted in Tier-3 base URLs."
 
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, "", "Invalid port in Tier-3 URL."
+
     path = (parsed.path or "").rstrip("/")
     for suffix in ("/v1/chat/completions", "/v1/models", "/v1", "/health"):
         if path.lower().endswith(suffix):
             path = path[: -len(suffix)].rstrip("/")
             break
 
-    host = parsed.hostname.lower()
-    netloc = f"{host}:{parsed.port}" if parsed.port and parsed.port != 443 else host
+    host = parsed.hostname.lower().strip("[]").rstrip(".")
+    formatted_host = f"[{host}]" if ":" in host else host
+    netloc = f"{formatted_host}:{port}" if port and port != 443 else formatted_host
     normalized = urllib.parse.urlunsplit(("https", netloc, path, "", "")).rstrip("/")
     return True, normalized, ""
 
@@ -180,10 +227,10 @@ def _check_tier3_host_allowlist(hostname: str) -> tuple[bool, str]:
     raw_allow = (getattr(settings, "TIER3_ALLOWED_HOSTS", "") or "").strip()
     if not raw_allow:
         return True, ""
-    allowed = [h.strip().lower().lstrip(".") for h in raw_allow.split(",") if h.strip()]
+    allowed = [h.strip().lower().lstrip(".").rstrip(".") for h in raw_allow.split(",") if h.strip()]
     if not allowed:
         return True, ""
-    host = hostname.lower().strip("[]")
+    host = hostname.lower().strip("[]").rstrip(".")
     if any(host == suffix or host.endswith("." + suffix) for suffix in allowed):
         return True, ""
     return False, f"Host '{host}' is not in TIER3_ALLOWED_HOSTS ({', '.join(allowed)})."
@@ -195,12 +242,17 @@ def validate_tier3_endpoint_url(url: str) -> tuple[bool, str, str]:
     if not ok:
         return False, "", err
     parsed = urllib.parse.urlsplit(normalized)
-    host_ok, host_err = _check_tier3_host_allowlist(parsed.hostname or "")
+    host = (parsed.hostname or "").lower().strip("[]").rstrip(".")
+    host_ok, host_err = _check_tier3_host_allowlist(host)
     if not host_ok:
         return False, "", host_err
-    port = parsed.port or 443
     try:
-        resolve_and_validate_public_ips(parsed.hostname or "", port)
+        port = parsed.port or 443
+    except ValueError:
+        return False, "", "Invalid port in Tier-3 URL."
+    try:
+        ips = resolve_and_validate_public_ips(host, port)
+        _cache_tier3_ips(normalized, ips)
     except Exception:
         return False, "", "Tier-3 endpoint URL must resolve strictly to public internet IP addresses."
     return True, normalized, ""
@@ -215,7 +267,8 @@ def validate_mcp_endpoint_url(url: str, allow_operator_private: bool = True) -> 
     """Validate MCP streamable_http server URL.
 
     Operator configuration (mcp_servers.json) can point to private service URLs
-    within the Docker network (e.g. http://my-mcp:8080).
+    within the Docker network (e.g. http://my-mcp:8080), while always blocking
+    cloud metadata and link-local 169.254.0.0/16 addresses.
     Non-operator/user input is strictly rejected if not a safe public URL.
     """
     if not url or not isinstance(url, str):
@@ -228,6 +281,18 @@ def validate_mcp_endpoint_url(url: str, allow_operator_private: bool = True) -> 
 
         if not parsed.hostname:
             return False, "Invalid URL: missing hostname."
+
+        hostname_lower = parsed.hostname.lower().strip("[]").rstrip(".")
+        if hostname_lower in _METADATA_HOSTNAMES:
+            return False, "Cloud metadata endpoints are blocked for MCP connections."
+
+        try:
+            direct_ip = ipaddress.ip_address(hostname_lower)
+            check_ip = direct_ip.ipv4_mapped if (isinstance(direct_ip, ipaddress.IPv6Address) and direct_ip.ipv4_mapped) else direct_ip
+            if isinstance(check_ip, ipaddress.IPv4Address) and check_ip in _LINK_LOCAL_V4:
+                return False, "Link-local metadata addresses are blocked for MCP connections."
+        except ValueError:
+            pass
 
         if not allow_operator_private:
             if not is_safe_public_url(url):

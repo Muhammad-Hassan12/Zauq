@@ -3,7 +3,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from backend.config import settings
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 class XPSlash(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -15,13 +15,16 @@ class XPSlash(commands.Cog):
         await interaction.response.defer(thinking=True)
         target_user = user or interaction.user
         target_id = str(target_user.id)
-        guild_id = str(interaction.guild_id) if interaction.guild_id else "global"
+        guild_id = str(interaction.guild_id) if interaction.guild_id else "dm"
 
         try:
             async with api_client(timeout=10.0) as client:
-                res = await client.get(f"{BACKEND_URL}/api/xp/rank?user_id={target_id}&guild_id={guild_id}")
+                res = await client.get(
+                    f"{BACKEND_URL}/api/xp/rank",
+                    params={"user_id": target_id, "guild_id": guild_id},
+                )
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Error fetching rank: {res.text}")
+                    await interaction.followup.send(f"⚠️ Error fetching rank: {format_backend_error(res)}")
                     return
 
                 data = res.json()
@@ -57,13 +60,16 @@ class XPSlash(commands.Cog):
     @app_commands.command(name="leaderboard", description="View top server members by XP")
     async def leaderboard(self, interaction: discord.Interaction):
         await interaction.response.defer(thinking=True)
-        guild_id = str(interaction.guild_id) if interaction.guild_id else "global"
+        if not interaction.guild_id:
+            await interaction.followup.send("⚠️ The XP leaderboard is only available inside a Discord server.", ephemeral=True)
+            return
+        guild_id = str(interaction.guild_id)
 
         try:
             async with api_client(timeout=10.0) as client:
-                res = await client.get(f"{BACKEND_URL}/api/xp/leaderboard?guild_id={guild_id}")
+                res = await client.get(f"{BACKEND_URL}/api/xp/leaderboard", params={"guild_id": guild_id})
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Error fetching leaderboard: {res.text}")
+                    await interaction.followup.send(f"⚠️ Error fetching leaderboard: {format_backend_error(res)}")
                     return
 
                 leaders = res.json().get("leaderboard", [])

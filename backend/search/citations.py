@@ -23,7 +23,8 @@ def canonicalize_url(url: str) -> str:
             host = host[4:]
         port = parsed.port
         default_port = 443 if parsed.scheme.lower() == "https" else 80
-        netloc = f"{host}:{port}" if (port and port != default_port) else host
+        host_fmt = f"[{host}]" if ":" in host else host
+        netloc = f"{host_fmt}:{port}" if (port and port != default_port) else host_fmt
         path = parsed.path or "/"
         if path != "/":
             path = path.rstrip("/")
@@ -57,9 +58,10 @@ def validate_citations(answer: str, source_urls: set[str]) -> str:
         return f"{title} (unverified source omitted)"
 
     # Keep code examples intact; their URLs are examples, not research citations.
+    # Supports balanced single-level parentheses (e.g. Wikipedia URLs).
     parts = re.split(r"(```[\s\S]*?```)", answer)
     return "".join(
         part if part.startswith("```")
-        else re.sub(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)", replace, part)
+        else re.sub(r"\[([^\]\n]+)\]\((https?://(?:[^\s()]|\([^\s()]*\))+)\)", replace, part)
         for part in parts
     )

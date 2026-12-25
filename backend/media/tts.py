@@ -1,7 +1,10 @@
-import os
+import asyncio
 import tempfile
 import edge_tts
-from typing import List, Dict
+from backend.utils.temp_manager import temp_file_manager
+
+_MAX_TTS_CHARS = 2000
+_TTS_TIMEOUT_SECONDS = 25.0
 
 VOICE_PRESETS = {
     # English
@@ -33,17 +36,26 @@ VOICE_PRESETS = {
     "nanami": "ja-JP-NanamiNeural"
 }
 
+
 async def generate_tts_audio(text: str, voice: str = "en-US-ChristopherNeural") -> str:
     """
     Synthesizes speech from text using Microsoft Edge TTS (free cloud neural synthesis).
-    Saves and returns path to generated .mp3 file.
+    Saves and returns path to generated .mp3 file inside the managed private temp dir.
     """
-    selected_voice = VOICE_PRESETS.get(voice.lower(), voice)
-    communicate = edge_tts.Communicate(text, selected_voice)
+    safe_text = (text or "").strip()[:_MAX_TTS_CHARS]
+    if not safe_text:
+        raise ValueError("TTS text cannot be empty.")
 
-    temp_dir = tempfile.gettempdir()
-    output_filename = f"zauq_tts_{os.urandom(6).hex()}.mp3"
-    output_path = os.path.join(temp_dir, output_filename)
+    selected_voice = VOICE_PRESETS.get((voice or "christopher").lower(), voice)
+    communicate = edge_tts.Communicate(safe_text, selected_voice)
 
-    await communicate.save(output_path)
+    with tempfile.NamedTemporaryFile(
+        dir=temp_file_manager.get_temp_dir(),
+        prefix="zauq_tts_",
+        suffix=".mp3",
+        delete=False,
+    ) as tmp:
+        output_path = tmp.name
+
+    await asyncio.wait_for(communicate.save(output_path), timeout=_TTS_TIMEOUT_SECONDS)
     return output_path

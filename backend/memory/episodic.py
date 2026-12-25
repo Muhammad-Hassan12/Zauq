@@ -37,6 +37,16 @@ _NEGATION_SIGNALS = [
     "used to", "previously", "formerly", "not anymore"
 ]
 
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _spawn_bg(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return task
+
+
 def _has_contradiction_signal(fact_text: str) -> bool:
     """Check if a fact text contains a contradiction/negation signal."""
     lower = fact_text.lower()
@@ -79,11 +89,11 @@ async def get_relevant_user_memories(
                 limit=limit
             )
             if memories:
-                # Reinforce accessed memories asynchronously in a single sequential task
                 mids = [mem.get("memory_id") for mem in memories if mem.get("memory_id")]
                 if mids:
-                    asyncio.create_task(_reinforce_memories_sequential(mids))
-                return memories
+                    _spawn_bg(_reinforce_memories_sequential(mids))
+            # Honor empty vector match instead of dumping unrelated recent memories
+            return memories if isinstance(memories, list) else []
     except Exception as e:
         logger.debug(f"Vector memory retrieval fallback for user {user_id}: {e}")
 
@@ -184,34 +194,33 @@ async def extract_and_store_user_memories(
                     )
 
                     skip_insert = False
+                    contradicted = False
+                    is_contradiction = _has_contradiction_signal(fact_str)
                     for existing_mem in similar:
                         sim = existing_mem.get("similarity", 0.0)
                         existing_id = existing_mem.get("memory_id")
 
-                        if sim >= 0.92:
-                            # Near-duplicate: reinforce existing, skip new insert
+                        if sim >= 0.92 and not is_contradiction:
                             logger.debug("Memory deduplication skipped a near-duplicate.")
                             if existing_id:
-                                asyncio.create_task(db_helper.reinforce_memory(existing_id))
+                                _spawn_bg(db_helper.reinforce_memory(existing_id))
                             skip_insert = True
                             break
 
-                        elif sim >= 0.80:
-                            # Close match: could be an update — reinforce, but still insert
-                            if existing_id:
-                                asyncio.create_task(db_helper.reinforce_memory(existing_id))
-
-                        # --- Contradiction Detection ---
-                        if sim >= 0.70 and _has_contradiction_signal(fact_str):
-                            # New fact contradicts an existing one — demote the old memory
+                        if sim >= 0.70 and is_contradiction:
                             logger.info(
                                 f"Contradiction detected for user {user_id}: "
                                 f"existing memory {existing_id} was demoted"
                             )
                             if existing_id:
-                                asyncio.create_task(db_helper.halve_memory_importance(existing_id))
-                            # Tag the new fact as a correction
-                            category = f"contradiction:{category}"
+                                _spawn_bg(db_helper.halve_memory_importance(existing_id))
+                            contradicted = True
+                        elif sim >= 0.80:
+                            if existing_id:
+                                _spawn_bg(db_helper.reinforce_memory(existing_id))
+
+                    if contradicted and not category.startswith("contradiction:"):
+                        category = f"contradiction:{category}"
 
                     if skip_insert:
                         continue

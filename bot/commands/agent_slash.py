@@ -8,7 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 from bot.auth import check_admin_authorization, make_denied_embed
 
 logger = logging.getLogger("zauq.bot.commands.agent")
@@ -275,13 +275,17 @@ class AgentSlash(commands.Cog):
         if not await check_admin_authorization(interaction):
             await interaction.followup.send(embed=make_denied_embed(),ephemeral=True)
             return
-        async with api_client(timeout=10) as client:
-            response=await client.post(f'{BACKEND_URL}/api/agent/config',json={'feature':'agent','enabled':enabled,'scope':scope.value if scope else 'channel','channel_id':str(interaction.channel_id),'guild_id':str(interaction.guild_id) if interaction.guild_id else None})
-        if response.status_code != 200:
-            await interaction.followup.send('Configuration could not be saved. Check backend availability and migrations.',ephemeral=True)
-            return
-        master=response.json().get('master_enabled')
-        await interaction.followup.send(f'Agent preference saved: {"enabled" if enabled else "disabled"}. Global master switch: {"on" if master else "off"}.',ephemeral=True)
+        try:
+            async with api_client(timeout=10, admin=True) as client:
+                response=await client.post(f'{BACKEND_URL}/api/agent/config',json={'feature':'agent','enabled':enabled,'scope':scope.value if scope else 'channel','channel_id':str(interaction.channel_id),'guild_id':str(interaction.guild_id) if interaction.guild_id else None})
+            if response.status_code != 200:
+                await interaction.followup.send(f'⚠️ Configuration could not be saved: {format_backend_error(response)}',ephemeral=True)
+                return
+            master=response.json().get('master_enabled')
+            await interaction.followup.send(f'Agent preference saved: {"enabled" if enabled else "disabled"}. Global master switch: {"on" if master else "off"}.',ephemeral=True)
+        except Exception as e:
+            logger.error(f"Error saving agent config: {e}")
+            await interaction.followup.send(f'❌ Error communicating with backend agent service: {e}',ephemeral=True)
 
 
 async def setup(bot: commands.Bot) -> None:

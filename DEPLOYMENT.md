@@ -15,8 +15,9 @@ For an **existing v3 installation**, apply the SQL files in this order, using th
 5. [005_v4_metrics.sql](backend/memory/migrations/005_v4_metrics.sql): complete telemetry and service-role-only aggregate.
 6. [006_v4_schema_repair.sql](backend/memory/migrations/006_v4_schema_repair.sql): repair early boolean auto modes and reconcile constraints.
 7. [007_v4_tier3_endpoints.sql](backend/memory/migrations/007_v4_tier3_endpoints.sql): nullable `endpoint_url` on `model_selection` and `default_endpoint_url` on `guild_configs` for dynamic per-channel/per-server Tier-3 worker URLs.
+8. [008_v4_reconcile_schema.sql](backend/memory/migrations/008_v4_reconcile_schema.sql): idempotent schema reconciliation adding missing timestamps, atomic reminder claim columns (`delivering`, `delivering_at`), hardened `increment_memory_access` RPC (`SET search_path = public` with restricted grants), explicit service-role RLS policy on `pending_actions`, and composite lookup indexes.
 
-Run `/admin health` (or `GET /api/admin/health`) after deployment to verify connected providers, Serper daily quota, Tier-3 reachability, sandbox/MCP state, and whether any Supabase migrations (`004`, `005`, `007`) are still pending.
+Run `/admin health` (or `GET /api/admin/health`) after deployment to verify connected providers, Serper daily quota, Tier-3 reachability, sandbox/MCP state, and whether any Supabase migrations (`004`, `005`, `007`, `008`) are still pending.
 
 The sequence is additive and rerunnable. Legacy boolean `true` becomes `auto`; `false` becomes `off`. It preserves explicit `allow_code_exec` values. Use the numbered SQL files as the executable upgrade source. Upgrades assume the v3 base tables already exist. Older pre-v3 deployments need the corresponding base-schema upgrade first.
 
@@ -31,9 +32,9 @@ cp .env.example .env
 openssl rand -hex 32
 ```
 
-Put the generated value in `INTERNAL_API_KEY`. Fill in the Discord token and the credentials you actually use; leave optional services blank. Keep `DEVELOPMENT_MODE=false`, `AGENT_RUNTIME_ENABLED=false` and `MCP_ENABLED=false` initially.
+Put the generated value in `INTERNAL_API_KEY`. Optionally set a separate `ADMIN_API_KEY` for admin and privileged configuration/mutation endpoints; if left blank, those checks fall back to `INTERNAL_API_KEY`. Fill in the Discord token and the credentials you actually use; leave optional services blank. Keep `DEVELOPMENT_MODE=false`, `AGENT_RUNTIME_ENABLED=false` and `MCP_ENABLED=false` initially.
 
-Set `SANDBOX_HOST_SPOOL_DIR` to an absolute Docker-host path, normally `/var/lib/zauq/sandbox`. The runner mounts that host directory at `/sandbox-spool` and maps code files back to the host path when starting sibling containers. Docker resolves bind sources on the daemon host, not inside the runner container. The runner must be able to create and clean files there. Remote Docker daemons need an equivalent shared path; a runner-local temporary directory alone does not work. [Docker bind-mount documentation](https://docs.docker.com/engine/storage/bind-mounts/).
+Set `SANDBOX_HOST_SPOOL_DIR` to an absolute Docker-host path, normally `/var/lib/zauq/sandbox`. The runner mounts that host directory at `/sandbox-spool` (mode `0775`, built with `TARGETARCH` and `DOCKER_GID` args in [Dockerfile.runner](Dockerfile.runner)) and maps code files back to the host path when starting sibling containers. Docker resolves bind sources on the daemon host, not inside the runner container. The runner must be able to create and clean files there. Remote Docker daemons need an equivalent shared path; a runner-local temporary directory alone does not work. [Docker bind-mount documentation](https://docs.docker.com/engine/storage/bind-mounts/).
 
 Pre-pull execution images; requests use `--pull never`:
 
@@ -47,7 +48,7 @@ docker compose up -d --build
 
 Only the runner mounts `/var/run/docker.sock`. Its environment contains the internal token and sandbox settings, excluding Discord, provider and Supabase credentials. The runner is a trusted Docker administrator; an execution-container boundary does not make the runner itself unprivileged. The backend and bot images copy selected source directories, and `.dockerignore` excludes local credentials and MCP secrets.
 
-The backend publishes **127.0.0.1:8002**. The runner listens on **8001 inside the Compose network**, with no host port. The bot uses `http://backend:8002`; the backend uses `http://sandbox-runner:8001`. All three receive the same internal key. Keep the Docker socket and internal API off public networks.
+The backend publishes **127.0.0.1:8002** and mounts the named `zauq_logs:/app/logs` volume (owned by uid `1000`). The runner listens on **8001 inside the internal `sandbox_net` network**, with no host port and no attachment to `zauq_network`, so the bot cannot reach `sandbox-runner` directly. Both `backend` and `sandbox-runner` define Python stdlib `healthcheck` probes, and Compose orders startup with `depends_on: condition: service_healthy`. The bot uses `http://backend:8002`; the backend uses `http://sandbox-runner:8001`. All three receive `INTERNAL_API_KEY`, and Compose passes `ADMIN_API_KEY` (when set) to `bot`. Keep the Docker socket and internal API off public networks.
 
 Check service health:
 
@@ -58,7 +59,7 @@ docker compose exec backend python -c "import httpx; print(httpx.get('http://san
 docker compose logs --tail=100 backend sandbox-runner bot
 ```
 
-For authenticated status/API requests, send `X-Zauq-Token` to the backend. The backend uses `X-Internal-Token` for the runner. `/health` is public liveness, not a guarantee that providers, database or execution images work. `/sandbox status` reports runner availability; execute a small permitted `/run` to verify the entire mount path.
+For authenticated status/API requests, send `X-Zauq-Token` to the backend. When `ADMIN_API_KEY` is configured, admin and privileged configuration/mutation endpoints additionally require `X-Zauq-Admin-Token` (self-service user memory deletion uses `DELETE /api/memory/purge` with `INTERNAL_API_KEY`). The backend uses `X-Internal-Token` for the runner. `/health` is public liveness, not a guarantee that providers, database or execution images work. `/sandbox status` reports runner availability; execute a small permitted `/run` to verify the entire mount path.
 
 ## Separate processes / PM2
 
@@ -94,9 +95,9 @@ Do not run development reload mode under production supervision. If an API must 
 
 ## MCP configuration
 
-Copy [config/mcp_servers.example.json](config/mcp_servers.example.json) to `config/mcp_servers.json`. Examples are disabled and require a real server/endpoint. Config is trusted operator input and is never accepted from chat. Prefer `${VARIABLE}` references for tokens.
+Copy [config/mcp_servers.example.json](config/mcp_servers.example.json) to `config/mcp_servers.json`. Examples are disabled and require a real server/endpoint. Config is trusted operator input and is never accepted from chat. Prefer `${VARIABLE}` references for tokens; core backend secrets (`INTERNAL_API_KEY`, `ADMIN_API_KEY`, `SUPABASE_KEY`, `DISCORD_BOT_TOKEN`) are blocked from interpolation, and empty string environment values are treated as unset for `${VAR:-default}`.
 
-Servers support `stdio` and `streamable_http`; SSE is not implemented. Omitted guild scope denies tool access. An explicit `allow_global_access:true` grants global scope; otherwise supply `allowed_guild_ids`. New discovered tools stay disabled unless named in `allowed_tools` or given a local `tool_risks` classification. Default risk is `write`; use `read` only for tools you have verified. `selection_keywords` controls cheap relevance routing for non-GitHub services.
+Servers support `stdio` and `streamable_http`; SSE is not implemented. Omitted guild scope denies tool access. An explicit `allow_global_access:true` grants global scope; otherwise supply `allowed_guild_ids`. Reserved `namespace_prefix` values (`web`, `code`, `native`, `system`) are rejected. New discovered tools stay disabled unless explicitly named in `allowed_tools`; `tool_risks` only overrides risk classification and never enables an ungranted tool. Default risk is `write`; use `read` only for tools you have verified. `selection_keywords` controls cheap relevance routing for non-GitHub services.
 
 Mount the actual operator config read-only into the backend when enabling MCP in Compose, and set `MCP_CONFIG_PATH` to that mounted path. It is intentionally excluded from images. Do not pass all backend credentials to a stdio server; configure only its required environment. Reconnection backs off and stops after five failures; an operator refresh restarts attempts.
 

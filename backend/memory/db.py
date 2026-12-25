@@ -53,6 +53,19 @@ def _is_missing_column_error(exc: Exception) -> bool:
     return "42703" in msg or ("column" in msg and "does not exist" in msg) or "pgrst204" in msg
 
 
+_MAX_LOCAL_CACHE_ENTRIES = 1024
+
+
+def _bounded_cache_set(cache: Dict[str, Any], key: str, value: Any) -> None:
+    """Insert into a local fallback dict with a bounded FIFO cap."""
+    if key in cache:
+        cache.pop(key, None)
+    elif len(cache) >= _MAX_LOCAL_CACHE_ENTRIES:
+        oldest_key = next(iter(cache))
+        cache.pop(oldest_key, None)
+    cache[key] = value
+
+
 class DatabaseHelper:
     def __init__(self):
         self.supabase: Optional[Client] = None
@@ -171,6 +184,7 @@ class DatabaseHelper:
         default_provider: Optional[str] = None,
         default_model_name: Optional[str] = None,
         admin_role_id: Optional[str] = None,
+        clear_admin_role: bool = False,
         moderation_enabled: Optional[bool] = None,
         moderation_sensitivity: Optional[str] = None,
         default_endpoint_url: Optional[str] = None,
@@ -182,7 +196,7 @@ class DatabaseHelper:
         if clear_default_endpoint:
             self._local_guild_endpoints.pop(guild_id, None)
         elif default_endpoint_url:
-            self._local_guild_endpoints[guild_id] = default_endpoint_url
+            _bounded_cache_set(self._local_guild_endpoints, guild_id, default_endpoint_url)
 
         if not self.supabase:
             out: Dict[str, Any] = {"guild_id": guild_id}
@@ -209,7 +223,7 @@ class DatabaseHelper:
             "default_tier": default_tier if default_tier is not None else existing.get("default_tier", 1),
             "default_provider": default_provider or existing.get("default_provider", "gemini"),
             "default_model_name": default_model_name or existing.get("default_model_name", "gemini-2.5-flash"),
-            "admin_role_id": admin_role_id if admin_role_id is not None else existing.get("admin_role_id"),
+            "admin_role_id": None if clear_admin_role else (admin_role_id if admin_role_id is not None else existing.get("admin_role_id")),
             "moderation_enabled": moderation_enabled if moderation_enabled is not None else existing.get("moderation_enabled", False),
             "moderation_sensitivity": moderation_sensitivity or existing.get("moderation_sensitivity", "medium"),
         }
@@ -378,7 +392,7 @@ class DatabaseHelper:
         if clean_prompt is None:
             self._local_channel_personas.pop(channel_id, None)
         else:
-            self._local_channel_personas[channel_id] = clean_prompt
+            _bounded_cache_set(self._local_channel_personas, channel_id, clean_prompt)
 
         if not self.supabase:
             return {"channel_id": channel_id, "system_persona_prompt": clean_prompt, "_persisted": False}
@@ -461,7 +475,7 @@ class DatabaseHelper:
         if clear_endpoint:
             self._local_channel_endpoints.pop(channel_id, None)
         elif endpoint_url:
-            self._local_channel_endpoints[channel_id] = endpoint_url
+            _bounded_cache_set(self._local_channel_endpoints, channel_id, endpoint_url)
 
         if not self.supabase:
             out: Dict[str, Any] = {
@@ -605,11 +619,28 @@ class DatabaseHelper:
 
     async def delete_user_memory(self, user_id: str, memory_id_or_prefix: str) -> tuple[bool, Optional[str], str]:
         """Delete a single episodic memory strictly owned by user_id (exact UUID or >=6 char prefix)."""
+        import uuid as _uuid
         if not self.supabase:
             return False, None, "Database is not configured."
         target = (memory_id_or_prefix or "").strip().lower()
         if len(target) < 6:
             return False, None, "Please provide at least the first 6 characters of the memory ID."
+        # Direct delete path for full UUIDs avoids the 100-row recency scan cap
+        try:
+            full_uuid = str(_uuid.UUID(target))
+            res = await self._run_db(
+                lambda: self.supabase.table("user_memories")
+                    .delete()
+                    .eq("user_id", user_id)
+                    .eq("memory_id", full_uuid)
+                    .execute(),
+                op_name="delete_user_memory_exact",
+            )
+            if res and res.data:
+                return True, full_uuid, "Memory deleted."
+            return False, None, "No matching memory found for your user ID."
+        except ValueError:
+            pass
         rows = await self.get_user_memories(user_id, limit=100)
         matches = [
             r for r in rows

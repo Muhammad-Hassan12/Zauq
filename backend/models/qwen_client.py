@@ -105,7 +105,7 @@ class QwenClient:
             if target:
                 blocks = [{'type':'text', 'text':str(target['content'])}]
                 for part in media_parts:
-                    mime = part.get('mime_type', 'image/png')
+                    mime = part.get('mime_type') or 'image/png'
                     if mime.startswith('image/') and part.get('bytes_b64'):
                         blocks.append({'type':'image_url','image_url':{'url':f"data:{mime};base64,{part['bytes_b64']}"}})
                 target['content'] = blocks
@@ -173,9 +173,10 @@ class QwenClient:
             data = response.json()
             record_usage('qwen', payload.get("model", self.default_model), data)
             try:
-                raw_text = data["choices"][0]["message"]["content"]
+                msg = data["choices"][0]["message"]
+                raw_text = msg.get("content") or ""
                 return sanitize_response_output(raw_text)
-            except (KeyError, IndexError) as e:
+            except (KeyError, IndexError, TypeError) as e:
                 raise RuntimeError(f"Unexpected response format from Qwen API: {data} ({e})")
 
     async def generate_stream(
@@ -285,12 +286,14 @@ class QwenClient:
                     canon_name = normalize_tool_call_name(raw_name)
                     raw_args = func.get("arguments", "{}")
                     if isinstance(raw_args, str):
+                        stripped = raw_args.strip()
                         try:
-                            args = json.loads(raw_args)
+                            parsed_args = json.loads(stripped) if stripped else {}
+                            args = parsed_args if isinstance(parsed_args, dict) else {"raw_args": raw_args}
                         except json.JSONDecodeError:
                             args = {"raw_args": raw_args}
                     else:
-                        args = raw_args or {}
+                        args = raw_args if isinstance(raw_args, dict) else {}
 
                     tool_calls.append(ToolCall(id=call_id, name=canon_name, arguments=args))
 

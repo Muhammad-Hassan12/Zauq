@@ -2,7 +2,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from bot.auth import check_admin_authorization, make_denied_embed
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 
 class RememberSlash(commands.Cog):
@@ -38,12 +38,18 @@ class RememberSlash(commands.Cog):
         chosen_scope = scope.value if scope else ("server" if interaction.guild_id else "global")
 
         if chosen_scope == "global":
-            if not await check_admin_authorization(interaction):
+            if not await self.bot.is_owner(interaction.user):
                 await interaction.followup.send(embed=make_denied_embed(), ephemeral=True)
                 return
             guild_id = "global"
         else:
-            guild_id = str(interaction.guild_id) if interaction.guild_id else "global"
+            if not interaction.guild_id:
+                await interaction.followup.send("⚠️ Server scope is only available inside a Discord server.", ephemeral=True)
+                return
+            if not await check_admin_authorization(interaction):
+                await interaction.followup.send(embed=make_denied_embed(), ephemeral=True)
+                return
+            guild_id = str(interaction.guild_id)
 
         category = source_type.value if source_type else "inside_joke"
         payload = {
@@ -53,10 +59,10 @@ class RememberSlash(commands.Cog):
         }
 
         try:
-            async with api_client(timeout=10.0) as client:
+            async with api_client(timeout=10.0, admin=(guild_id == "global")) as client:
                 res = await client.post(f"{BACKEND_URL}/api/lore/add", json=payload)
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Failed to store lore: {res.text}")
+                    await interaction.followup.send(f"⚠️ Failed to store lore: {format_backend_error(res)}")
                     return
 
                 scope_label = "Global (All Servers & DMs)" if guild_id == "global" else f"Server ({interaction.guild.name if interaction.guild else guild_id})"

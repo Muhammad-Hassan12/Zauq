@@ -1,19 +1,24 @@
-import httpx
 import discord
-from backend.config import settings
 from bot.api import BACKEND_URL, api_client
+
 
 async def check_admin_authorization(interaction: discord.Interaction) -> bool:
     """
     Verifies if interaction user is authorized to configure Zauq:
-    1. Direct Messages: Always authorized for personal settings.
+    1. Direct Messages: Bot owner only (never arbitrary DM users).
     2. Server Owner: Always authorized.
     3. Discord Administrator Permission: Always authorized.
     4. Discord 'Manage Server' or 'Manage Channels' Permission: Authorized.
     5. Member has designated admin/staff role configured in guild_configs.
     """
     if not interaction.guild:
-        return True
+        try:
+            client = getattr(interaction, "client", None)
+            if client and hasattr(client, "is_owner"):
+                return bool(await client.is_owner(interaction.user))
+        except Exception:
+            pass
+        return False
 
     member = interaction.user
     if not isinstance(member, discord.Member):
@@ -30,8 +35,8 @@ async def check_admin_authorization(interaction: discord.Interaction) -> bool:
     # Check designated custom admin role in Supabase guild_configs
     try:
         guild_id = str(interaction.guild.id)
-        async with api_client(timeout=3.0) as client:
-            res = await client.get(f"{BACKEND_URL}/api/admin/config?guild_id={guild_id}")
+        async with api_client(timeout=3.0, admin=True, guild_id=guild_id) as client:
+            res = await client.get(f"{BACKEND_URL}/api/admin/config", params={"guild_id": guild_id})
             if res.status_code == 200:
                 cfg = res.json()
                 admin_role_id = cfg.get("admin_role_id")
@@ -43,6 +48,7 @@ async def check_admin_authorization(interaction: discord.Interaction) -> bool:
         pass
 
     return False
+
 
 def make_denied_embed() -> discord.Embed:
     embed = discord.Embed(

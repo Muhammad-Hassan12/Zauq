@@ -4,7 +4,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from backend.config import settings
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 class ImageSlash(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -40,8 +40,7 @@ class ImageSlash(commands.Cog):
             async with api_client(timeout=90.0) as client:
                 res = await client.post(f"{BACKEND_URL}/api/media/image", json=payload)
                 if res.status_code != 200:
-                    err_msg = res.json().get("detail", res.text) if res.headers.get("content-type") == "application/json" else res.text
-                    await interaction.followup.send(f"⚠️ Image Generation Error ({res.status_code}): {err_msg}")
+                    await interaction.followup.send(f"⚠️ Image Generation Error ({res.status_code}): {format_backend_error(res)}")
                     return
 
                 image_bytes = io.BytesIO(res.content)
@@ -49,7 +48,7 @@ class ImageSlash(commands.Cog):
 
                 embed = discord.Embed(
                     title="🎨 AI Image Generation",
-                    description=f"**Prompt:** *\"{prompt}\"*",
+                    description=f"**Prompt:** *\"{prompt[:3900]}\"*",
                     color=discord.Color.blue()
                 )
                 embed.set_image(url="attachment://zauq_ai_art.png")

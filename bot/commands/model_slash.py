@@ -1,9 +1,10 @@
 import discord
 from discord import app_commands
 from discord.ext import commands
+from backend.config import settings
 from backend.models.catalog import PROVIDERS, get_models_for_provider, get_provider
 from bot.auth import check_admin_authorization, make_denied_embed
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
 
 
 class ModelSlash(commands.Cog):
@@ -22,7 +23,7 @@ class ModelSlash(commands.Cog):
             async with api_client(timeout=10.0) as client:
                 res = await client.get(f"{BACKEND_URL}/api/model/status", params={"channel_id": channel_id, "guild_id": guild_id})
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Error fetching status: {res.text}")
+                    await interaction.followup.send(f"⚠️ Error fetching status: {format_backend_error(res)}")
                     return
 
                 data = res.json()
@@ -135,6 +136,13 @@ class ModelSlash(commands.Cog):
         channel_id = str(interaction.channel_id)
         guild_id = str(interaction.guild_id) if interaction.guild_id else "dm"
         chosen_scope = scope.value if scope else "channel"
+        if chosen_scope == "server" and not interaction.guild_id:
+            await interaction.followup.send("⚠️ Server scope is only available inside a Discord server.", ephemeral=True)
+            return
+        if tunnel_url and settings.KAGGLE_API_KEY and not settings.TIER3_ALLOWED_HOSTS:
+            if not await self.bot.is_owner(interaction.user):
+                await interaction.followup.send(embed=make_denied_embed(), ephemeral=True)
+                return
         user_name = interaction.user.display_name
 
         payload = {
@@ -149,14 +157,10 @@ class ModelSlash(commands.Cog):
         }
 
         try:
-            async with api_client(timeout=15.0) as client:
+            async with api_client(timeout=15.0, admin=True) as client:
                 res = await client.post(f"{BACKEND_URL}/api/model/set", json=payload)
                 if res.status_code != 200:
-                    try:
-                        err_detail = res.json().get("detail", res.text)
-                    except Exception:
-                        err_detail = res.text
-                    await interaction.followup.send(f"⚠️ Failed to update configuration: {err_detail}")
+                    await interaction.followup.send(f"⚠️ Failed to update configuration: {format_backend_error(res)}")
                     return
 
                 data = res.json().get("data", {})
@@ -222,8 +226,18 @@ class ModelSlash(commands.Cog):
         if not await check_admin_authorization(interaction):
             await interaction.followup.send(embed=make_denied_embed(), ephemeral=True)
             return
+        if not interaction.guild_id and not await self.bot.is_owner(interaction.user):
+            await interaction.followup.send(embed=make_denied_embed(), ephemeral=True)
+            return
+        if settings.KAGGLE_API_KEY and not settings.TIER3_ALLOWED_HOSTS:
+            if not await self.bot.is_owner(interaction.user):
+                await interaction.followup.send(embed=make_denied_embed(), ephemeral=True)
+                return
 
         chosen_scope = scope.value if scope else "channel"
+        if chosen_scope == "server" and not interaction.guild_id:
+            await interaction.followup.send("⚠️ Server scope is only available inside a Discord server.", ephemeral=True)
+            return
         payload = {
             "channel_id": str(interaction.channel_id),
             "guild_id": str(interaction.guild_id) if interaction.guild_id else "dm",
@@ -234,14 +248,10 @@ class ModelSlash(commands.Cog):
             "updated_by": interaction.user.display_name,
         }
         try:
-            async with api_client(timeout=15.0) as client:
+            async with api_client(timeout=15.0, admin=True) as client:
                 res = await client.post(f"{BACKEND_URL}/api/model/tunnel", json=payload)
                 if res.status_code != 200:
-                    try:
-                        detail = res.json().get("detail", res.text)
-                    except Exception:
-                        detail = res.text
-                    await interaction.followup.send(f"⚠️ Could not connect tunnel: {detail}")
+                    await interaction.followup.send(f"⚠️ Could not connect tunnel: {format_backend_error(res)}")
                     return
 
                 data = res.json()
@@ -249,9 +259,10 @@ class ModelSlash(commands.Cog):
                 active_model = data.get("model_name", "default")
                 latency = data.get("latency_ms", 0)
                 persisted = data.get("persisted", True)
+                actual_scope = data.get("scope", chosen_scope)
                 embed = discord.Embed(
                     title="🔗 Tier-3 Tunnel Connected",
-                    description=f"Verified and saved **`{host}`** for **{chosen_scope}** scope.",
+                    description=f"Verified and saved **`{host}`** for **{actual_scope}** scope.",
                     color=discord.Color.green() if persisted else discord.Color.orange(),
                 )
                 embed.add_field(name="Model", value=f"`{active_model}`", inline=True)
@@ -281,7 +292,7 @@ class ModelSlash(commands.Cog):
 
         channel_id = str(interaction.channel_id)
         try:
-            async with api_client(timeout=10.0) as client:
+            async with api_client(timeout=10.0, admin=True) as client:
                 res = await client.post(f"{BACKEND_URL}/api/model/reset", params={"channel_id": channel_id})
                 if res.status_code == 200:
                     embed = discord.Embed(
@@ -291,7 +302,7 @@ class ModelSlash(commands.Cog):
                     )
                     await interaction.followup.send(embed=embed)
                 else:
-                    await interaction.followup.send(f"⚠️ Failed to reset channel model: {res.text}")
+                    await interaction.followup.send(f"⚠️ Failed to reset channel model: {format_backend_error(res)}")
         except Exception as e:
             await interaction.followup.send(f"❌ Error resetting model: {e}")
 

@@ -159,7 +159,7 @@ Mention the bot or reply to one of its messages to begin a conversation. A succe
 
 For local sandbox execution, run the separate runner under a Docker-capable identity and set `SANDBOX_RUNNER_URL=http://127.0.0.1:8001`. The backend process should not need Docker privileges. Execution images must be pre-pulled; requests never pull them automatically.
 
-For Docker Compose or supervised VPS processes, follow [DEPLOYMENT.md](DEPLOYMENT.md). Compose supplies the shared host spool, matching service keys and service addresses; it publishes the backend on loopback and keeps the runner inside its network. Enable agent/MCP tools first in a restricted test channel using the documented rollout procedure.
+For Docker Compose or supervised VPS processes, follow [DEPLOYMENT.md](DEPLOYMENT.md). Compose supplies the shared host spool, matching service keys, healthchecks and service addresses; it publishes the backend on loopback and isolates the runner on an internal `sandbox_net` network unreachable directly from `bot`. Enable agent/MCP tools first in a restricted test channel using the documented rollout procedure.
 
 ## Configuration
 
@@ -169,6 +169,7 @@ The complete template is [.env.example](.env.example). Important settings are:
 | --- | --- |
 | `DISCORD_BOT_TOKEN` | Discord client authentication |
 | `INTERNAL_API_KEY` | Shared bot/backend/runner authentication and pending-action signing |
+| `ADMIN_API_KEY` | Optional secondary key for admin and privileged config/mutation endpoints (falls back to `INTERNAL_API_KEY` if blank) |
 | `GEMINI_API_KEY`, `DO_MODEL_ACCESS_KEY`, `ANTHROPIC_API_KEY`, `QWEN_API_KEY`, `DEEPSEEK_API_KEY` | Configure the providers you use |
 | `SUPABASE_URL`, `SUPABASE_KEY` | Persistent profiles, memory, approvals and telemetry |
 | `SERPER_API_KEY` | Search credentials; Serper is the configured web search provider |
@@ -241,9 +242,9 @@ Search can incur Serper charges; inference, images, voice and other services fol
 
 ## Security and privacy
 
-Tool authorization is enforced by application policy rather than model instructions. Arguments are validated before dispatch, documents/tool output are treated as untrusted data, direct web fetches pin validated public IPs, and generated download bytes are sanitized alongside previews. Execution containers run without networking under a non-root identity; the runner itself remains a trusted Docker administrator.
+Tool authorization is enforced by application policy rather than model instructions. Arguments are validated before dispatch, documents/tool output are treated as untrusted data, direct web fetches pin validated public IPs, MCP tools require explicit `allowed_tools` grants (blocking core backend secret interpolation), and generated download bytes are sanitized alongside previews. Execution containers run without networking under a non-root identity with `--ipc none` and `noexec` `/dev/shm`; the runner itself remains a trusted Docker administrator.
 
-Write/destructive actions require signed approval by the initiating user or a Discord administrator. Approvals expire within five minutes and are claimed once. A timeout or crash after claiming can leave the external outcome uncertain; verify the target system before staging a replacement action.
+Write/destructive actions require signed approval by the initiating user or a Discord administrator. Read endpoints omit HMAC action signatures, approvals expire within five minutes, and claims are executed once. A timeout or crash after claiming can leave the external outcome uncertain; verify the target system before staging a replacement action.
 
 Prompts, history, memories and attachments may reach configured external services. A local model does not automatically disable remote preprocessing, search or fallback. `/forget` deletes existing episodic facts; it does not delete Discord history, logs, lore or provider copies, and it is not a permanent extraction opt-out. [PRIVACY.md](PRIVACY.md) describes recipients, retention and operator responsibilities.
 

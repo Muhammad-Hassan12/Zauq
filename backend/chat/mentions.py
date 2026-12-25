@@ -12,7 +12,7 @@ from backend.config import settings
 
 _CODE_SPLIT_RE = re.compile(r"(```[\s\S]*?```|`[^`\n]+`)")
 _ROLE_MENTION_RE = re.compile(r"<@&\d+>")
-_MASS_MENTION_RE = re.compile(r"@(everyone|here)\b", re.IGNORECASE)
+_MASS_MENTION_RE = re.compile(r"(?<![A-Za-z0-9._%+\-])@(everyone|here)\b", re.IGNORECASE)
 _COMBINED_USER_RE = re.compile(
     r"<@!?(\d+)>|(?<![A-Za-z0-9._%+\-])@([A-Za-z0-9_.\-]{2,32})"
 )
@@ -91,9 +91,11 @@ def sanitize_discord_mentions(
         raw_name = match.group(2)
         if raw_name.lower() in ("everyone", "here"):
             return match.group(0)
-        uid = unique_username_to_id.get(raw_name.lower())
+        trimmed_name = raw_name.rstrip(".-")
+        trailing = raw_name[len(trimmed_name):]
+        uid = unique_username_to_id.get(trimmed_name.lower())
         if uid:
-            return _approve_or_fallback(uid, raw_name)
+            return _approve_or_fallback(uid, trimmed_name) + trailing
         return match.group(0)
 
     parts = _CODE_SPLIT_RE.split(text)
@@ -105,8 +107,8 @@ def sanitize_discord_mentions(
             out_parts.append(part)
             continue
         cleaned = _MASS_MENTION_RE.sub(lambda m: f"@\u200b{m.group(1)}", part)
-        cleaned = _ROLE_MENTION_RE.sub("@role", cleaned)
         cleaned = _COMBINED_USER_RE.sub(_replace_user_token, cleaned)
+        cleaned = _ROLE_MENTION_RE.sub("@role", cleaned)
         out_parts.append(cleaned)
 
     return "".join(out_parts), approved_ordered

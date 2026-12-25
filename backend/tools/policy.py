@@ -104,8 +104,11 @@ class ToolPolicy:
 
             return PolicyDecision.ALLOW
 
-        # risk == "read" -> allow
-        return PolicyDecision.ALLOW
+        # risk == "read" -> allow; unknown risk -> fail closed (DENY)
+        if spec.risk == "read":
+            return PolicyDecision.ALLOW
+        logger.warning(f"Policy DENY: tool '{spec.name}' has unrecognized risk level '{spec.risk}'")
+        return PolicyDecision.DENY
 
     def allow_privileged(self, tool_name: str) -> None:
         """Add a canonical tool name to the privileged allowlist at runtime."""

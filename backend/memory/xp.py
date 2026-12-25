@@ -17,8 +17,8 @@ class XPManager:
 
     @staticmethod
     def _calculate_streak(existing: Dict[str, Any]) -> int:
-        """Returns the updated streak_days based on last_active_date."""
-        today = datetime.date.today()
+        """Returns the updated streak_days based on last_active_date (UTC)."""
+        today = datetime.datetime.now(datetime.timezone.utc).date()
         last_active_date = existing.get("last_active_date")
         current_streak = existing.get("streak_days", 0)
 
@@ -63,8 +63,9 @@ class XPManager:
             )
             existing = res.data[0] if res.data else None
 
-            now_iso = datetime.datetime.utcnow().isoformat()
-            today_iso = datetime.date.today().isoformat()
+            now_utc = datetime.datetime.now(datetime.timezone.utc)
+            now_iso = now_utc.isoformat()
+            today_iso = now_utc.date().isoformat()
 
             if existing:
                 new_xp = existing.get("xp", 0) + xp_amount
@@ -114,11 +115,54 @@ class XPManager:
                     "trivia_correct": 1 if stat_type == "trivia_correct" else 0,
                     "trivia_played": 1 if "trivia" in stat_type else 0,
                 }
-                in_res = await db_helper._run_db(
-                    lambda: db_helper.supabase.table("user_stats").insert(payload).execute(),
-                    op_name="award_xp_insert",
-                )
-                return in_res.data[0] if in_res.data else payload
+                try:
+                    in_res = await db_helper._run_db(
+                        lambda: db_helper.supabase.table("user_stats").insert(payload).execute(),
+                        op_name="award_xp_insert",
+                    )
+                    return in_res.data[0] if in_res.data else payload
+                except Exception as ins_err:
+                    # Handle concurrent first-message PK collision (23505)
+                    if "23505" not in str(ins_err) and "duplicate" not in str(ins_err).lower():
+                        raise
+                    refetch = await db_helper._run_db(
+                        lambda: db_helper.supabase.table("user_stats")
+                            .select("*")
+                            .eq("user_id", user_id)
+                            .eq("guild_id", guild_id or "global")
+                            .execute(),
+                        op_name="award_xp_retry_select",
+                    )
+                    if not (refetch and refetch.data):
+                        raise
+                    existing = refetch.data[0]
+                    retry_xp = existing.get("xp", 0) + xp_amount
+                    retry_payload = {
+                        "xp": retry_xp,
+                        "level": self.calculate_level(retry_xp),
+                        "streak_days": self._calculate_streak(existing),
+                        "last_active_date": today_iso,
+                        "last_active_at": now_iso,
+                        "display_name": display_name or existing.get("display_name", "User"),
+                    }
+                    if stat_type == "message":
+                        retry_payload["messages_count"] = existing.get("messages_count", 0) + 1
+                    elif stat_type == "command":
+                        retry_payload["commands_used"] = existing.get("commands_used", 0) + 1
+                    elif stat_type == "trivia_correct":
+                        retry_payload["trivia_correct"] = existing.get("trivia_correct", 0) + 1
+                        retry_payload["trivia_played"] = existing.get("trivia_played", 0) + 1
+                    elif stat_type == "trivia_played":
+                        retry_payload["trivia_played"] = existing.get("trivia_played", 0) + 1
+                    up_res = await db_helper._run_db(
+                        lambda: db_helper.supabase.table("user_stats")
+                            .update(retry_payload)
+                            .eq("user_id", user_id)
+                            .eq("guild_id", guild_id or "global")
+                            .execute(),
+                        op_name="award_xp_retry_update",
+                    )
+                    return up_res.data[0] if up_res.data else retry_payload
 
         except Exception as e:
             logger.error(f"Failed to award XP to user {user_id} in guild {guild_id}: {e}")
@@ -170,17 +214,17 @@ class XPManager:
             return {"xp": 0, "level": 1, "rank": 1}
 
     async def get_leaderboard(self, guild_id: Optional[str] = None, limit: int = 10) -> List[Dict[str, Any]]:
-        if not db_helper.supabase:
+        if not db_helper.supabase or not guild_id or guild_id == "global":
+            # Prevent cross-guild leakage when no specific guild scope is provided
             return []
 
         try:
-            query = db_helper.supabase.table("user_stats").select("*")
-            if guild_id and guild_id != "global":
-                query = query.eq("guild_id", guild_id)
-            res = await asyncio.to_thread(
-                lambda: query.order("xp", desc=True).limit(limit).execute()
+            query = db_helper.supabase.table("user_stats").select("*").eq("guild_id", guild_id)
+            res = await db_helper._run_db(
+                lambda: query.order("xp", desc=True).limit(limit).execute(),
+                op_name="get_leaderboard",
             )
-            return res.data or []
+            return (res.data or []) if res else []
         except Exception as e:
             logger.error(f"Error fetching leaderboard: {e}")
             return []

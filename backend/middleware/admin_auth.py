@@ -40,7 +40,9 @@ async def require_admin_token(request: Request) -> None:
         request.headers.get("X-Zauq-Admin-Token")
         or request.headers.get("X-Zauq-Token", "")
     )
-    if not token or not hmac.compare_digest(token, effective_key):
+    if not token or not hmac.compare_digest(
+        token.encode("utf-8"), effective_key.encode("utf-8")
+    ):
         logger.warning(
             "Unauthorized admin request to %s from %s",
             request.url.path,

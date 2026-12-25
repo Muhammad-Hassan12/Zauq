@@ -1,6 +1,6 @@
 # Contributing to Zauq
 
-Read [ARCHITECTURE.md](ARCHITECTURE.md), the relevant phase in [v4-Update.md](v4-Update.md), and existing tests before changing behavior. Keep Discord delivery, orchestration, providers, tools and sandbox execution in their established layers. Finish a phase with passing checks and a short changelog before starting the next.
+Read [ARCHITECTURE.md](ARCHITECTURE.md), [DEPLOYMENT.md](DEPLOYMENT.md), and existing tests before changing behavior. Keep Discord delivery, orchestration, providers, tools and sandbox execution in their established layers. Finish a phase with passing checks and a short changelog before starting the next.
 
 ## Development
 
@@ -12,7 +12,7 @@ python -m compileall -q backend bot tests
 pip check
 ```
 
-Tests live in `tests/`; historical utility probes in `backend/utils/` are not a replacement for pytest and may require deliberate runtime setup. The real MCP stdio and HTTP fixtures are owned by `tests/mcp/fixtures/`.
+All regression and integration suites live in `tests/`. The real MCP stdio and HTTP fixtures are owned by `tests/mcp/fixtures/`.
 
 ## External integration gates
 

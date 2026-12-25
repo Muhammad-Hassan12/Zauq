@@ -4,7 +4,8 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 from backend.config import settings
-from bot.api import BACKEND_URL, api_client
+from bot.api import BACKEND_URL, api_client, format_backend_error
+from bot.auth import make_denied_embed
 
 class StatsSlash(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -13,13 +14,19 @@ class StatsSlash(commands.Cog):
     @app_commands.command(name="stats", description="View server request volume, latency, and LLM provider metrics")
     async def server_stats(self, interaction: discord.Interaction):
         await interaction.response.defer(thinking=True)
-        guild_id = str(interaction.guild_id) if interaction.guild_id else "global"
+        if not interaction.guild_id:
+            if not await self.bot.is_owner(interaction.user):
+                await interaction.followup.send(embed=make_denied_embed(), ephemeral=True)
+                return
+            guild_id = "global"
+        else:
+            guild_id = str(interaction.guild_id)
 
         try:
-            async with api_client(timeout=10.0) as client:
-                res = await client.get(f"{BACKEND_URL}/api/admin/metrics?guild_id={guild_id}")
+            async with api_client(timeout=10.0, admin=True) as client:
+                res = await client.get(f"{BACKEND_URL}/api/admin/metrics", params={"guild_id": guild_id})
                 if res.status_code != 200:
-                    await interaction.followup.send(f"⚠️ Metrics Error: {res.text}")
+                    await interaction.followup.send(f"⚠️ Metrics Error: {format_backend_error(res)}")
                     return
 
                 data = res.json()
